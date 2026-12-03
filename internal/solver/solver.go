@@ -36,7 +36,8 @@ func (m MissingDep) String() string {
 
 // ConflictError describes a package conflict or ABI incompatibility.
 type ConflictError struct {
-	Reason string
+	Reason           string
+	NeedsFullRebuild bool
 }
 
 // Plan is the output of dependency resolution.
@@ -52,13 +53,28 @@ func (p Plan) OK() bool {
 	return len(p.Missing) == 0 && len(p.Conflicts) == 0
 }
 
+// NeedsFullRebuild reports whether any conflict was caused by a locked core package
+// or base runtime ABI incompatibility.
+func (p Plan) NeedsFullRebuild() bool {
+	for _, c := range p.Conflicts {
+		if c.NeedsFullRebuild {
+			return true
+		}
+	}
+	return false
+}
+
 // Options configures solver behavior (host-aware vs isolated, target arch, ABI checks).
 type Options struct {
-	TargetArch string
-	HostGlibc  string // Empty skips host ABI check (e.g. isolated mode).
-	HostPkgs   map[string]db.InstalledPackage
-	UserPkgs   map[string]db.InstalledPackage
-	Pool       []Candidate
+	TargetArch           string
+	HostGlibc            string // Empty skips host ABI check (e.g. isolated mode).
+	HostPkgs             map[string]db.InstalledPackage
+	UserPkgs             map[string]db.InstalledPackage
+	Pool                 []Candidate
+	LockedPkgs           map[string]bool // Core packages in HostPkgs/UserPkgs that must not be upgraded.
+	SkipInstalledRoots   bool            // Skip root packages already installed in UserPkgs/HostPkgs.
+	SkipSameVersionRoots bool            // Skip root packages already installed at the exact same version.
+	CheckHostConflicts   bool            // Also check Conflicts/Breaks against HostPkgs (e.g. runtime-delta).
 }
 
 // Resolve computes an ordered installation plan for the requested root package names.
@@ -158,10 +174,30 @@ func Resolve(roots []string, opts Options) Plan {
 		return Candidate{}, false
 	}
 
+	lockedInstalledVersion := func(pkgName string) (string, bool) {
+		if !opts.LockedPkgs[pkgName] {
+			return "", false
+		}
+		if u, ok := opts.UserPkgs[pkgName]; ok {
+			return u.Meta.Version, true
+		}
+		if h, ok := opts.HostPkgs[pkgName]; ok {
+			return h.Meta.Version, true
+		}
+		return "", false
+	}
+
 	var resolvePkg func(c Candidate)
 	resolvePkg = func(c Candidate) {
 		name := c.Meta.Package
 		if _, ok := selected[name]; ok || visiting[name] {
+			return
+		}
+		if instVer, locked := lockedInstalledVersion(name); locked {
+			plan.Conflicts = append(plan.Conflicts, ConflictError{
+				Reason:           fmt.Sprintf("locked core package %s (%s) cannot be upgraded to %s", name, instVer, c.Meta.Version),
+				NeedsFullRebuild: true,
+			})
 			return
 		}
 		visiting[name] = true
@@ -170,6 +206,7 @@ func Resolve(roots []string, opts Options) Plan {
 			plan.Conflicts = append(plan.Conflicts, ConflictError{
 				Reason: fmt.Sprintf("package %s requires %s, which is newer than host %s (use an isolated env)",
 					name, c.MaxGlibc, opts.HostGlibc),
+				NeedsFullRebuild: opts.CheckHostConflicts || len(opts.LockedPkgs) > 0,
 			})
 		}
 
@@ -207,21 +244,36 @@ func Resolve(roots []string, opts Options) Plan {
 				continue
 			}
 
-			// Otherwise pick the first matching candidate from the available pool.
+			// Otherwise pick the first matching non-locked candidate from the available pool.
 			var chosen Candidate
 			var found bool
+			var lockErr string
 			for _, alt := range clause {
 				if cand, ok := findCandidate(alt); ok {
+					if instVer, locked := lockedInstalledVersion(cand.Meta.Package); locked {
+						if lockErr == "" {
+							lockErr = fmt.Sprintf("locked core package %s (%s) cannot be upgraded to %s (required by %s)",
+								cand.Meta.Package, instVer, cand.Meta.Version, name)
+						}
+						continue
+					}
 					chosen = cand
 					found = true
 					break
 				}
 			}
 			if !found {
-				plan.Missing = append(plan.Missing, MissingDep{
-					RequiredBy: name,
-					Clause:     clause,
-				})
+				if lockErr != "" {
+					plan.Conflicts = append(plan.Conflicts, ConflictError{
+						Reason:           lockErr,
+						NeedsFullRebuild: true,
+					})
+				} else {
+					plan.Missing = append(plan.Missing, MissingDep{
+						RequiredBy: name,
+						Clause:     clause,
+					})
+				}
 				continue
 			}
 			resolvePkg(chosen)
@@ -233,6 +285,16 @@ func Resolve(roots []string, opts Options) Plan {
 	}
 
 	for _, rootName := range roots {
+		if opts.SkipInstalledRoots {
+			if src, ok := checkInstalled(deb.DepAlternative{Name: rootName}); ok {
+				if src == "host" {
+					hostUsed[rootName] = true
+				} else {
+					userUsed[rootName] = true
+				}
+				continue
+			}
+		}
 		cands := byName[rootName]
 		if len(cands) == 0 {
 			plan.Missing = append(plan.Missing, MissingDep{
@@ -241,13 +303,37 @@ func Resolve(roots []string, opts Options) Plan {
 			})
 			continue
 		}
+		if opts.SkipSameVersionRoots {
+			if u, ok := opts.UserPkgs[rootName]; ok && u.Meta.Version == cands[0].Meta.Version {
+				userUsed[rootName] = true
+				continue
+			}
+		}
 		resolvePkg(cands[0])
 	}
 
 	// Check Conflicts/Breaks across selected packages and installed packages.
 	for _, c := range plan.InstallOrder {
-		checkConflictClauses(c.Meta.Package, c.Meta.Conflicts, "Conflicts", selected, opts.UserPkgs, &plan)
-		checkConflictClauses(c.Meta.Package, c.Meta.Breaks, "Breaks", selected, opts.UserPkgs, &plan)
+		checkConflictClauses(c.Meta.Package, c.Meta.Conflicts, "Conflicts", selected, opts.UserPkgs, opts.HostPkgs, opts.CheckHostConflicts, opts.LockedPkgs, &plan)
+		checkConflictClauses(c.Meta.Package, c.Meta.Breaks, "Breaks", selected, opts.UserPkgs, opts.HostPkgs, opts.CheckHostConflicts, opts.LockedPkgs, &plan)
+	}
+	// Check reverse Conflicts/Breaks from existing packages against newly selected/upgraded packages,
+	// and verify upgrades do not break locked core packages' dependencies.
+	checkReverseInstalled := func(pkgs map[string]db.InstalledPackage, label string) {
+		for pkgName, inst := range pkgs {
+			if _, upgraded := selected[pkgName]; upgraded {
+				continue
+			}
+			checkInstalledConflictClauses(pkgName, inst.Meta.Conflicts, "Conflicts", label, selected, opts.LockedPkgs[pkgName], &plan)
+			checkInstalledConflictClauses(pkgName, inst.Meta.Breaks, "Breaks", label, selected, opts.LockedPkgs[pkgName], &plan)
+			if opts.LockedPkgs[pkgName] {
+				checkLockedDependsAgainstUpgrades(pkgName, inst.Meta, selected, &plan)
+			}
+		}
+	}
+	checkReverseInstalled(opts.UserPkgs, "installed")
+	if opts.CheckHostConflicts {
+		checkReverseInstalled(opts.HostPkgs, "base runtime")
 	}
 
 	for k := range hostUsed {
@@ -262,7 +348,7 @@ func Resolve(roots []string, opts Options) Plan {
 	return plan
 }
 
-func checkConflictClauses(pkg string, clauses []deb.DepClause, kind string, selected map[string]Candidate, userPkgs map[string]db.InstalledPackage, plan *Plan) {
+func checkConflictClauses(pkg string, clauses []deb.DepClause, kind string, selected map[string]Candidate, userPkgs, hostPkgs map[string]db.InstalledPackage, checkHost bool, lockedPkgs map[string]bool, plan *Plan) {
 	for _, clause := range clauses {
 		for _, alt := range clause {
 			if alt.Name == pkg {
@@ -270,14 +356,67 @@ func checkConflictClauses(pkg string, clauses []deb.DepClause, kind string, sele
 			}
 			if sel, ok := selected[alt.Name]; ok && Satisfies(sel.Meta.Version, alt.Op, alt.Version) {
 				plan.Conflicts = append(plan.Conflicts, ConflictError{
-					Reason: fmt.Sprintf("%s %s with selected package %s (%s)", pkg, kind, alt.Name, sel.Meta.Version),
+					Reason:           fmt.Sprintf("%s %s with selected package %s (%s)", pkg, kind, alt.Name, sel.Meta.Version),
+					NeedsFullRebuild: lockedPkgs[alt.Name],
 				})
 			}
-			if usr, ok := userPkgs[alt.Name]; ok && Satisfies(usr.Meta.Version, alt.Op, alt.Version) {
+			if _, upgraded := selected[alt.Name]; !upgraded {
+				if usr, ok := userPkgs[alt.Name]; ok && Satisfies(usr.Meta.Version, alt.Op, alt.Version) {
+					plan.Conflicts = append(plan.Conflicts, ConflictError{
+						Reason:           fmt.Sprintf("%s %s with installed package %s (%s)", pkg, kind, alt.Name, usr.Meta.Version),
+						NeedsFullRebuild: lockedPkgs[alt.Name],
+					})
+				}
+				if checkHost {
+					if hst, ok := hostPkgs[alt.Name]; ok && Satisfies(hst.Meta.Version, alt.Op, alt.Version) {
+						plan.Conflicts = append(plan.Conflicts, ConflictError{
+							Reason:           fmt.Sprintf("%s %s with base runtime package %s (%s)", pkg, kind, alt.Name, hst.Meta.Version),
+							NeedsFullRebuild: lockedPkgs[alt.Name],
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func checkInstalledConflictClauses(instPkg string, clauses []deb.DepClause, kind, label string, selected map[string]Candidate, isLocked bool, plan *Plan) {
+	for _, clause := range clauses {
+		for _, alt := range clause {
+			if alt.Name == instPkg {
+				continue
+			}
+			if sel, ok := selected[alt.Name]; ok && Satisfies(sel.Meta.Version, alt.Op, alt.Version) {
 				plan.Conflicts = append(plan.Conflicts, ConflictError{
-					Reason: fmt.Sprintf("%s %s with installed package %s (%s)", pkg, kind, alt.Name, usr.Meta.Version),
+					Reason:           fmt.Sprintf("%s package %s %s with selected package %s (%s)", label, instPkg, kind, alt.Name, sel.Meta.Version),
+					NeedsFullRebuild: isLocked,
 				})
 			}
+		}
+	}
+}
+
+func checkLockedDependsAgainstUpgrades(lockedPkg string, meta deb.PackageMeta, selected map[string]Candidate, plan *Plan) {
+	allClauses := make([]deb.DepClause, 0, len(meta.PreDepends)+len(meta.Depends))
+	allClauses = append(allClauses, meta.PreDepends...)
+	allClauses = append(allClauses, meta.Depends...)
+	for _, clause := range allClauses {
+		mentionsSelected := false
+		satisfied := false
+		for _, alt := range clause {
+			if sel, ok := selected[alt.Name]; ok {
+				mentionsSelected = true
+				if Satisfies(sel.Meta.Version, alt.Op, alt.Version) {
+					satisfied = true
+					break
+				}
+			}
+		}
+		if mentionsSelected && !satisfied {
+			plan.Conflicts = append(plan.Conflicts, ConflictError{
+				Reason:           fmt.Sprintf("upgraded package breaks locked core package %s dependency", lockedPkg),
+				NeedsFullRebuild: true,
+			})
 		}
 	}
 }

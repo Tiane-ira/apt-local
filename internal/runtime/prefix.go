@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/apt-local/apt-local/internal/config"
 )
 
 // PrefixBackend executes commands directly on the host using userspace environment variables
@@ -29,7 +31,15 @@ func (p *PrefixBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, target, spec.Args...)
+	adjustedArgs := AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, p.Name())
+	execBin, execArgs, usedGuestLinker := resolvePrefixLinkerInvocation(rootfs, spec.Command, target, adjustedArgs)
+	if usedGuestLinker {
+		Debugf("prefix exec via guest linker=%s target=%s", execBin, target)
+	} else {
+		Debugf("prefix exec direct target=%s args=%v", execBin, execArgs)
+	}
+
+	cmd := exec.CommandContext(ctx, execBin, execArgs...)
 	if spec.Cwd != "" {
 		cmd.Dir = spec.Cwd
 	}
@@ -38,11 +48,22 @@ func (p *PrefixBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	cmd.Stderr = os.Stderr
 
 	extraEnv := PrefixEnvVars(rootfs, "", true)
+	hasGuestLinker := config.FindGuestLinker(rootfs) != ""
+	if usedGuestLinker || hasGuestLinker {
+		// Never expose guest libc.so.6 via global LD_LIBRARY_PATH; dynamic ELFs receive
+		// guest library paths safely via ld-linux --library-path without breaking host /bin/sh.
+		extraEnv = stripEnvKey(extraEnv, "LD_LIBRARY_PATH")
+	}
 	if spec.GUIPassthrough {
 		extraEnv = append(extraEnv, GUIEnvVars()...)
+		extraEnv = appendFontconfigEnv(spec.Layout, extraEnv, "", true)
 	}
 	extraEnv = append(extraEnv, spec.EnvVars...)
-	cmd.Env = mergeEnv(BuildChildEnv(spec.Layout, nil), extraEnv)
+	merged := mergeEnv(BuildChildEnv(spec.Layout, nil), extraEnv)
+	if (usedGuestLinker || hasGuestLinker) && !hasEnvKey(spec.EnvVars, "LD_LIBRARY_PATH") {
+		merged = stripEnvKey(merged, "LD_LIBRARY_PATH")
+	}
+	cmd.Env = merged
 
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {

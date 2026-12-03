@@ -45,6 +45,19 @@ type Backend interface {
 	Exec(ctx context.Context, spec ExecSpec) (int, error)
 }
 
+// DebugEnabled reports whether verbose runtime diagnostics are enabled via APT_LOCAL_DEBUG.
+func DebugEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("APT_LOCAL_DEBUG")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+// Debugf writes runtime diagnostics to stderr when APT_LOCAL_DEBUG is enabled.
+func Debugf(format string, args ...any) {
+	if DebugEnabled() {
+		fmt.Fprintf(os.Stderr, "[runtime] "+format+"\n", args...)
+	}
+}
+
 // DetectCapabilitiesWithLibexec probes kernel capabilities and checks embedded/system proot & fuse-overlayfs.
 func DetectCapabilitiesWithLibexec(libexecDir string) Capabilities {
 	caps := DetectCapabilities()

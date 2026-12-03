@@ -75,6 +75,44 @@ apt-local env bootstrap myapp-isolated.bundle.tar.zst --env ubuntu24 --distro no
 apt-local env use ubuntu24
 ```
 
+### 场景 C：宿主机 GLIBC 较老（如 `GLIBC 2.30` 装要求 `GLIBC 2.34+` 的包）
+
+由于 GLIBC 向下兼容，只需在有网机单独打包一次高版本共享 Runtime 并在离线机导入；之后日常安装时：
+- **系统 GLIBC 够用**：自动安装到默认 `default` (`host-aware`) 环境，零额外开销；
+- **系统 GLIBC 不够用**：`apt-local install` 自动分流到共享高版本 Runtime，且 `PATH` 命令垫片自动路由执行（受限无 UserNS/PRoot 环境自动通过 `ld-linux --library-path` 拉起）。
+
+```bash
+# Runtime 依赖配置位于项目 config/ 目录（纯文本包名列表，支持 # 注释与 a|b 互斥首选组）：
+#   - config/runtime-default.list ：默认基础 + 桌面（[desktop]）Runtime 依赖包
+#   - config/runtime-delta.list   ：增量补充包（可含可选 [expose_shims] 声明导入时按需暴露的命令）
+
+# [Step 1: 外网有网机] 全量打包：同时打包默认配置 + 增量配置（默认优先清华源，只需一次）
+apt-local runtime pack --distro noble -o glibc-noble.runtime.tar.zst
+# 如需切换官方源、自定义配置路径或自定义镜像，可加：--mirror official / --config / --delta-config
+
+# [Step 2: 内网目标机] 离线导入为共享 Runtime（仅支持 .runtime.tar.zst 或 .runtime-delta.tar.zst 归档）
+apt-local runtime import glibc-noble.runtime.tar.zst
+apt-local runtime list
+
+# [Step 3: 正常安装任意高版本 .deb，自动检测并分流（加 -v 可输出详细诊断日志）
+apt-local install ./myapp_requiring_glibc234.deb
+
+# （可选）增量打包与增量导入：直接以默认配置为基线，只打包 config/runtime-delta.list 中的增量包（无需 --against）
+apt-local runtime pack --delta --distro noble -o extra.runtime-delta.tar.zst
+# 也可继续使用 --against 指定已有归档作为精确基线，或通过命令行追加额外包名：
+# apt-local runtime pack --against glibc-noble.runtime.tar.zst python3 ffmpeg -o extra.runtime-delta.tar.zst
+# 内网增量导入补丁（默认不暴露包内命令行工具到 PATH；可用 --expose-manifest-shims 或 runtime expose 按需暴露）：
+apt-local runtime import extra.runtime-delta.tar.zst
+apt-local runtime import extra.runtime-delta.tar.zst --expose-manifest-shims
+apt-local runtime expose python3
+apt-local runtime unexpose python3
+
+# （可选）若后续需针对共享 Runtime 在外网按差量打包复杂依赖 App，无需重复打入 libc6：
+apt-local snapshot export --env runtime-noble runtime.snap
+apt-local bundle pack myapp --distro noble --mode isolated --against runtime.snap -o myapp.bundle.tar.zst
+apt-local bundle install myapp.bundle.tar.zst
+```
+
 ---
 
 ### 安装后如何使用这个 App？

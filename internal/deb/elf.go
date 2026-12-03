@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -83,10 +84,19 @@ func InspectELF(r io.ReaderAt) (ELFInfo, bool, error) {
 
 // InspectHostGlibc probes the host's amd64 libc.so.6 to find the highest GLIBC_* version provided.
 func InspectHostGlibc() (string, string, error) {
+	return InspectGlibcInRoot("/")
+}
+
+// InspectGlibcInRoot probes a rootfs (or "/" for host) for amd64 libc.so.6 and returns
+// its path and the highest GLIBC_* version provided.
+func InspectGlibcInRoot(rootfs string) (string, string, error) {
+	if rootfs == "" {
+		rootfs = "/"
+	}
 	candidates := []string{
-		"/lib/x86_64-linux-gnu/libc.so.6",
-		"/usr/lib/x86_64-linux-gnu/libc.so.6",
-		"/lib64/libc.so.6",
+		filepath.Join(rootfs, "lib", "x86_64-linux-gnu", "libc.so.6"),
+		filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu", "libc.so.6"),
+		filepath.Join(rootfs, "lib64", "libc.so.6"),
 	}
 	for _, path := range candidates {
 		f, err := os.Open(path)

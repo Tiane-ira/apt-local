@@ -26,6 +26,15 @@ func (p *PRootBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 		return 1, fmt.Errorf("proot binary path is empty")
 	}
 
+	extraEnv := append([]string(nil), spec.EnvVars...)
+	if spec.GUIPassthrough {
+		extraEnv = append(GUIEnvVars(), extraEnv...)
+		extraEnv = appendFontconfigEnv(spec.Layout, extraEnv, "/run", false)
+	}
+	if !hasEnvKey(extraEnv, "PATH") {
+		extraEnv = append(extraEnv, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+	}
+
 	args, err := buildPRootArgs(spec)
 	if err != nil {
 		return 1, err
@@ -35,15 +44,8 @@ func (p *PRootBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-
-	extraEnv := append([]string(nil), spec.EnvVars...)
-	if spec.GUIPassthrough {
-		extraEnv = append(GUIEnvVars(), extraEnv...)
-	}
-	if !hasEnvKey(extraEnv, "PATH") {
-		extraEnv = append(extraEnv, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-	}
 	cmd.Env = BuildChildEnv(spec.Layout, extraEnv)
+	Debugf("proot exec bin=%s rootfs=%s cmd=%q args=%v", p.PRootBin, spec.Layout.RootFS, spec.Command, spec.Args)
 
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -113,16 +115,17 @@ func buildPRootArgs(spec ExecSpec) ([]string, error) {
 		if spec.Layout.Config.Mode == config.ModeIsolated {
 			args = appendBindIfExists(args, "/etc/machine-id", "/etc/machine-id")
 		}
+		for _, fm := range CollectHostFontMounts(spec.Layout.Config.Mode) {
+			args = appendBindIfExists(args, fm.HostPath, fm.GuestPath)
+		}
+		args = appendBindIfExists(args, "/mnt/c/Windows/Fonts", "/mnt/c/Windows/Fonts")
 	}
 
 	target := spec.Command
 	if target == "" {
 		target = "/bin/bash"
 	}
-	cmdArgs := spec.Args
-	if spec.GUIPassthrough {
-		cmdArgs = AdjustGUIArgs(target, cmdArgs, "proot")
-	}
+	cmdArgs := AdjustGUIArgsWithLayout(spec.Layout, target, spec.Args, "proot")
 	args = append(args, target)
 	args = append(args, cmdArgs...)
 	return args, nil

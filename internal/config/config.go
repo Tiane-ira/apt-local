@@ -7,7 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"time"
+
+	"github.com/apt-local/apt-local/internal/deb"
 )
 
 const (
@@ -80,14 +83,20 @@ func (p Paths) ActiveEnvFile() string {
 	return filepath.Join(p.ConfigDir, "active-env")
 }
 
+func (p Paths) ShimsMapFile() string {
+	return filepath.Join(p.DataDir, "shims.json")
+}
+
 // EnvConfig describes a single apt-local userspace environment.
 type EnvConfig struct {
-	Name      string    `json:"name"`
-	Mode      string    `json:"mode"`
-	Distro    string    `json:"distro,omitempty"`
-	Arch      string    `json:"arch"`
-	Backend   string    `json:"backend"`
-	CreatedAt time.Time `json:"created_at"`
+	Name          string    `json:"name"`
+	Mode          string    `json:"mode"`
+	Distro        string    `json:"distro,omitempty"`
+	Arch          string    `json:"arch"`
+	Backend       string    `json:"backend"`
+	ProvidedGlibc string    `json:"provided_glibc,omitempty"`
+	IsRuntime     bool      `json:"is_runtime,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 // EnvLayout provides filesystem paths for an environment.
@@ -138,6 +147,40 @@ func (l EnvLayout) EnsureDirs() error {
 		}
 	}
 	return nil
+}
+
+// IsBootstrapped reports whether RootFS contains a shell and dynamic linker ready to run maintainer scripts.
+func (l EnvLayout) IsBootstrapped() bool {
+	if l.Config.Mode != ModeIsolated {
+		return true
+	}
+	hasShell := false
+	for _, rel := range []string{filepath.Join("bin", "sh"), filepath.Join("usr", "bin", "sh"), filepath.Join("bin", "bash"), filepath.Join("usr", "bin", "bash")} {
+		if _, err := os.Lstat(filepath.Join(l.RootFS, rel)); err == nil {
+			hasShell = true
+			break
+		}
+	}
+	if !hasShell {
+		return false
+	}
+	return FindGuestLinker(l.RootFS) != ""
+}
+
+// FindGuestLinker returns the path to ld-linux-x86-64.so.2 inside rootfs, or empty string if absent.
+func FindGuestLinker(rootfs string) string {
+	candidates := []string{
+		filepath.Join(rootfs, "lib64", "ld-linux-x86-64.so.2"),
+		filepath.Join(rootfs, "usr", "lib64", "ld-linux-x86-64.so.2"),
+		filepath.Join(rootfs, "lib", "x86_64-linux-gnu", "ld-linux-x86-64.so.2"),
+		filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu", "ld-linux-x86-64.so.2"),
+	}
+	for _, p := range candidates {
+		if _, err := os.Lstat(p); err == nil {
+			return p
+		}
+	}
+	return ""
 }
 
 // Manager manages apt-local environments on disk.
@@ -302,6 +345,64 @@ func (m *Manager) List() ([]EnvConfig, error) {
 		out = append(out, layout.Config)
 	}
 	return out, nil
+}
+
+func (m *Manager) UpdateConfig(cfg EnvConfig) error {
+	if err := ValidateEnvName(cfg.Name); err != nil {
+		return err
+	}
+	envFile := filepath.Join(m.Paths.EnvDir(cfg.Name), "env.json")
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal env config: %w", err)
+	}
+	return os.WriteFile(envFile, append(data, '\n'), 0o644)
+}
+
+// FindCompatibleIsolatedEnv finds an isolated environment (preferring shared runtimes)
+// whose provided GLIBC version satisfies requiredGlibc.
+func (m *Manager) FindCompatibleIsolatedEnv(requiredGlibc string) (EnvLayout, string, bool, error) {
+	envs, err := m.List()
+	if err != nil {
+		return EnvLayout{}, "", false, err
+	}
+	type match struct {
+		layout   EnvLayout
+		provided string
+	}
+	var matches []match
+	for _, cfg := range envs {
+		if cfg.Mode != ModeIsolated {
+			continue
+		}
+		layout := m.Paths.Layout(cfg)
+		provided := cfg.ProvidedGlibc
+		if provided == "" {
+			if _, p, pErr := deb.InspectGlibcInRoot(layout.RootFS); pErr == nil {
+				provided = p
+			}
+		}
+		if provided == "" {
+			continue
+		}
+		if requiredGlibc == "" || deb.CompareGlibcTags(provided, requiredGlibc) >= 0 {
+			matches = append(matches, match{layout: layout, provided: provided})
+		}
+	}
+	if len(matches) == 0 {
+		return EnvLayout{}, "", false, nil
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		// Prefer lowest sufficient GLIBC (minimal version gap), then IsRuntime, then name.
+		if cmp := deb.CompareGlibcTags(matches[i].provided, matches[j].provided); cmp != 0 {
+			return cmp < 0
+		}
+		if matches[i].layout.Config.IsRuntime != matches[j].layout.Config.IsRuntime {
+			return matches[i].layout.Config.IsRuntime
+		}
+		return matches[i].layout.Config.Name < matches[j].layout.Config.Name
+	})
+	return matches[0].layout, matches[0].provided, true, nil
 }
 
 func (m *Manager) Delete(name string) error {

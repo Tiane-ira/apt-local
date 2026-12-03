@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -14,8 +16,29 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apt-local/apt-local/internal/bundle"
+	"github.com/apt-local/apt-local/internal/config"
+	"github.com/apt-local/apt-local/internal/db"
 	"github.com/apt-local/apt-local/internal/deb"
+	aptruntime "github.com/apt-local/apt-local/internal/runtime"
+	"github.com/apt-local/apt-local/internal/shim"
 )
+
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "__internal-probe-userns":
+			os.Exit(0)
+		case "__internal-exec":
+			if err := aptruntime.RunInternalExec(); err != nil {
+				fmt.Fprintf(os.Stderr, "apt-local internal-exec: %v\n", err)
+				os.Exit(1)
+			}
+			os.Exit(0)
+		}
+	}
+	os.Exit(m.Run())
+}
 
 func makeTestDeb(t *testing.T, pkgName, ver, depends string, files map[string]string) string {
 	t.Helper()
@@ -358,5 +381,694 @@ func TestCLIUpgradeConffileAutoremovePurge(t *testing.T) {
 	}
 	if _, err := os.Stat(confPath); !os.IsNotExist(err) {
 		t.Fatalf("expected conffile deleted after purge, err=%v", err)
+	}
+}
+
+func makeSyntheticELFWithGlibc(t *testing.T, verdefTag, verneedTag string) []byte {
+	t.Helper()
+	// Build a minimal 64-bit little-endian ELF with .dynstr and optional SHT_GNU_VERDEF / SHT_GNU_VERNEED.
+	const (
+		ehdrSize = 64
+		shdrSize = 64
+	)
+	dynstr := []byte("\x00libc.so.6\x00")
+	var defOff, needOff uint32
+	if verdefTag != "" {
+		defOff = uint32(len(dynstr))
+		dynstr = append(dynstr, append([]byte(verdefTag), 0)...)
+	}
+	if verneedTag != "" {
+		needOff = uint32(len(dynstr))
+		dynstr = append(dynstr, append([]byte(verneedTag), 0)...)
+	}
+
+	var verdefBytes []byte
+	if verdefTag != "" {
+		var b bytes.Buffer
+		_ = binary.Write(&b, binary.LittleEndian, uint16(1))  // vd_version
+		_ = binary.Write(&b, binary.LittleEndian, uint16(0))  // vd_flags (non-base)
+		_ = binary.Write(&b, binary.LittleEndian, uint16(2))  // vd_ndx
+		_ = binary.Write(&b, binary.LittleEndian, uint16(1))  // vd_cnt
+		_ = binary.Write(&b, binary.LittleEndian, uint32(0))  // vd_hash
+		_ = binary.Write(&b, binary.LittleEndian, uint32(20)) // vd_aux
+		_ = binary.Write(&b, binary.LittleEndian, uint32(0))  // vd_next
+		_ = binary.Write(&b, binary.LittleEndian, defOff)     // vda_name
+		_ = binary.Write(&b, binary.LittleEndian, uint32(0))  // vda_next
+		verdefBytes = b.Bytes()
+	}
+
+	var verneedBytes []byte
+	if verneedTag != "" {
+		var b bytes.Buffer
+		_ = binary.Write(&b, binary.LittleEndian, uint16(1))  // vn_version
+		_ = binary.Write(&b, binary.LittleEndian, uint16(1))  // vn_cnt
+		_ = binary.Write(&b, binary.LittleEndian, uint32(1))  // vn_file ("libc.so.6")
+		_ = binary.Write(&b, binary.LittleEndian, uint32(16)) // vn_aux
+		_ = binary.Write(&b, binary.LittleEndian, uint32(0))  // vn_next
+		_ = binary.Write(&b, binary.LittleEndian, uint32(0))  // vna_hash
+		_ = binary.Write(&b, binary.LittleEndian, uint16(0))  // vna_flags
+		_ = binary.Write(&b, binary.LittleEndian, uint16(2))  // vna_other
+		_ = binary.Write(&b, binary.LittleEndian, needOff)    // vna_name
+		_ = binary.Write(&b, binary.LittleEndian, uint32(0))  // vna_next
+		verneedBytes = b.Bytes()
+	}
+
+	shstrtab := []byte("\x00.dynstr\x00.gnu.version_d\x00.gnu.version_r\x00.shstrtab\x00")
+	// Sections: 0=NULL, 1=.dynstr, 2=.gnu.version_d, 3=.gnu.version_r, 4=.shstrtab
+	var body bytes.Buffer
+	dynstrOffset := ehdrSize
+	body.Write(dynstr)
+	verdefOffset := ehdrSize + body.Len()
+	body.Write(verdefBytes)
+	verneedOffset := ehdrSize + body.Len()
+	body.Write(verneedBytes)
+	shstrOffset := ehdrSize + body.Len()
+	body.Write(shstrtab)
+	shoff := ehdrSize + body.Len()
+
+	var elfBuf bytes.Buffer
+	hdr := make([]byte, ehdrSize)
+	copy(hdr[0:4], "\x7fELF")
+	hdr[4] = 2 // ELFCLASS64
+	hdr[5] = 1 // ELFDATA2LSB
+	hdr[6] = 1
+	binary.LittleEndian.PutUint16(hdr[16:18], 3) // ET_DYN
+	binary.LittleEndian.PutUint16(hdr[18:20], 62)
+	binary.LittleEndian.PutUint32(hdr[20:24], 1)
+	binary.LittleEndian.PutUint64(hdr[40:48], uint64(shoff))
+	binary.LittleEndian.PutUint16(hdr[52:54], ehdrSize)
+	binary.LittleEndian.PutUint16(hdr[58:60], shdrSize)
+	binary.LittleEndian.PutUint16(hdr[60:62], 5) // e_shnum
+	binary.LittleEndian.PutUint16(hdr[62:64], 4) // e_shstrndx
+	elfBuf.Write(hdr)
+	elfBuf.Write(body.Bytes())
+
+	writeShdr := func(nameIdx uint32, typ uint32, off, sz, link uint64) {
+		sh := make([]byte, shdrSize)
+		binary.LittleEndian.PutUint32(sh[0:4], nameIdx)
+		binary.LittleEndian.PutUint32(sh[4:8], typ)
+		binary.LittleEndian.PutUint64(sh[24:32], off)
+		binary.LittleEndian.PutUint64(sh[32:40], sz)
+		binary.LittleEndian.PutUint32(sh[40:44], uint32(link))
+		elfBuf.Write(sh)
+	}
+	writeShdr(0, 0, 0, 0, 0)
+	writeShdr(1, uint32(elf.SHT_STRTAB), uint64(dynstrOffset), uint64(len(dynstr)), 0)
+	if len(verdefBytes) > 0 {
+		writeShdr(9, uint32(elf.SHT_GNU_VERDEF), uint64(verdefOffset), uint64(len(verdefBytes)), 1)
+	} else {
+		writeShdr(9, uint32(elf.SHT_NULL), 0, 0, 0)
+	}
+	if len(verneedBytes) > 0 {
+		writeShdr(24, uint32(elf.SHT_GNU_VERNEED), uint64(verneedOffset), uint64(len(verneedBytes)), 1)
+	} else {
+		writeShdr(24, uint32(elf.SHT_NULL), 0, 0, 0)
+	}
+	writeShdr(39, uint32(elf.SHT_STRTAB), uint64(shstrOffset), uint64(len(shstrtab)), 0)
+	return elfBuf.Bytes()
+}
+
+func TestCLIRuntimeImportAutoRouteAndIsolatedSnapshot(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("APT_LOCAL_CONFIG_DIR", filepath.Join(base, "cfg"))
+	t.Setenv("APT_LOCAL_CACHE_DIR", filepath.Join(base, "cache"))
+	t.Setenv("APT_LOCAL_DATA_DIR", filepath.Join(base, "data"))
+	t.Setenv("APT_LOCAL_STATE_DIR", filepath.Join(base, "state"))
+
+	runCLI := func(args ...string) (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := buildRootCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	origProbe := inspectHostGlibc
+	inspectHostGlibc = func() (string, string, error) {
+		return "/lib/x86_64-linux-gnu/libc.so.6", "GLIBC_2.30", nil
+	}
+	t.Cleanup(func() { inspectHostGlibc = origProbe })
+
+	// Build a synthetic runtime archive containing libc6 (GLIBC_2.39) and dash (/bin/sh).
+	rtDir := filepath.Join(base, "rt-debs")
+	_ = os.MkdirAll(rtDir, 0o755)
+	libcBytes := makeSyntheticELFWithGlibc(t, "GLIBC_2.39", "")
+	libcDebBytes := makeTestDebBytes(t, "libc6", "2.39-0ubuntu8", "", map[string]string{
+		"./lib/x86_64-linux-gnu/libc.so.6": string(libcBytes),
+		"./lib64/ld-linux-x86-64.so.2":     "linker",
+		"./usr/bin/ldd":                    "#!/bin/sh\n",
+	})
+	dashDebBytes := makeTestDebBytes(t, "dash", "0.5.12-6", "libc6 (>= 2.34)", map[string]string{
+		"./bin/sh": "#!/bin/sh\n",
+	})
+	libcLoosePath := filepath.Join(rtDir, "libc6.deb")
+	_ = os.WriteFile(libcLoosePath, libcDebBytes, 0o644)
+	_ = os.WriteFile(filepath.Join(rtDir, "dash.deb"), dashDebBytes, 0o644)
+
+	sumHex := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	pkgIdx := fmt.Sprintf(
+		"Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\nFilename: pool/libc6.deb\nSize: %d\nSHA256: %s\n\n"+
+			"Package: dash\nVersion: 0.5.12-6\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\nFilename: pool/dash.deb\nSize: %d\nSHA256: %s\n\n",
+		len(libcDebBytes), sumHex(libcDebBytes),
+		len(dashDebBytes), sumHex(dashDebBytes),
+	)
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(pkgIdx))
+	_ = gw.Close()
+	gzBytes := gzBuf.Bytes()
+	relTxt := fmt.Sprintf("Suite: noble\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n", sumHex(gzBytes), len(gzBytes))
+
+	rtSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dists/noble/Release":
+			_, _ = w.Write([]byte(relTxt))
+		case "/dists/noble/main/binary-amd64/Packages.gz":
+			_, _ = w.Write(gzBytes)
+		case "/pool/libc6.deb":
+			_, _ = w.Write(libcDebBytes)
+		case "/pool/dash.deb":
+			_, _ = w.Write(dashDebBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer rtSrv.Close()
+
+	emptyDeltaCfg := filepath.Join(base, "empty-delta.list")
+	if err := os.WriteFile(emptyDeltaCfg, []byte("# empty\n"), 0o644); err != nil {
+		t.Fatalf("write empty delta config: %v", err)
+	}
+	rtArchive := filepath.Join(base, "glibc-noble.runtime.tar.zst")
+	if out, err := runCLI(
+		"runtime", "pack", "dash",
+		"--distro", "noble",
+		"--profile", "minimal",
+		"--delta-config", emptyDeltaCfg,
+		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", rtSrv.URL),
+		"--allow-unsigned",
+		"-o", rtArchive,
+	); err != nil {
+		t.Fatalf("runtime pack failed: %v\n%s", err, out)
+	}
+
+	// Loose .deb directories and .deb files must be rejected by runtime import.
+	if _, err := runCLI("runtime", "import", rtDir, "--name", "runtime-noble", "--skip-scripts"); err == nil {
+		t.Fatalf("expected runtime import to reject deb directory")
+	}
+	if _, err := runCLI("runtime", "import", libcLoosePath, "--name", "runtime-noble", "--skip-scripts"); err == nil {
+		t.Fatalf("expected runtime import to reject loose .deb file")
+	}
+
+	// An app requiring GLIBC_2.34 should fail cleanly with guidance before any runtime is imported.
+	appELF := makeSyntheticELFWithGlibc(t, "", "GLIBC_2.34")
+	appDeb := makeTestDeb(t, "modern-tool", "1.0-1", "libc6 (>= 2.34)", map[string]string{
+		"./usr/bin/modern-tool": string(appELF),
+	})
+	if _, err := runCLI("install", "--skip-scripts", appDeb); err == nil || !strings.Contains(err.Error(), "runtime import") {
+		t.Fatalf("expected missing runtime guidance error, got: %v", err)
+	}
+
+	// Import shared high-version GLIBC runtime archive.
+	impOut, err := runCLI("runtime", "import", rtArchive, "--name", "runtime-noble", "--skip-scripts")
+	if err != nil {
+		t.Fatalf("runtime import failed: %v\n%s", err, impOut)
+	}
+	if !strings.Contains(impOut, "GLIBC_2.39") {
+		t.Fatalf("expected GLIBC_2.39 in runtime import output:\n%s", impOut)
+	}
+
+	rtList, err := runCLI("runtime", "list")
+	if err != nil {
+		t.Fatalf("runtime list failed: %v\n%s", err, rtList)
+	}
+	if !strings.Contains(rtList, "runtime-noble") || !strings.Contains(rtList, "GLIBC_2.39") {
+		t.Fatalf("unexpected runtime list:\n%s", rtList)
+	}
+
+	// Verify snapshot export --env runtime-noble exports runtime's GLIBC_2.39 and isolated packages only.
+	rtSnap := filepath.Join(base, "runtime.snap")
+	snapOut, err := runCLI("snapshot", "export", "--env", "runtime-noble", rtSnap)
+	if err != nil {
+		t.Fatalf("snapshot export failed: %v\n%s", err, snapOut)
+	}
+	loadedSnap, snapPkgs, err := db.LoadSnapshot(rtSnap)
+	if err != nil {
+		t.Fatalf("LoadSnapshot: %v", err)
+	}
+	if loadedSnap.HostGlibc != "GLIBC_2.39" {
+		t.Fatalf("snapshot HostGlibc = %q, want GLIBC_2.39", loadedSnap.HostGlibc)
+	}
+	if _, ok := snapPkgs["libc6"]; !ok {
+		t.Fatalf("expected libc6 in isolated runtime snapshot, got %v", snapPkgs)
+	}
+
+	// Verify FindCompatibleIsolatedEnv selects runtime-noble for GLIBC_2.34 and rejects GLIBC_2.99.
+	mgr, err := newEnvManager()
+	if err != nil {
+		t.Fatalf("newEnvManager: %v", err)
+	}
+	if _, _, found, err := mgr.FindCompatibleIsolatedEnv("GLIBC_2.99"); err != nil || found {
+		t.Fatalf("expected no runtime for GLIBC_2.99, got found=%v err=%v", found, err)
+	}
+
+	// Verify installing modern-tool WITHOUT --env automatically routes to runtime-noble and binds shim.
+	autoOut, err := runCLI("install", "--skip-scripts", appDeb)
+	if err != nil {
+		t.Fatalf("auto-routed install failed: %v\n%s", err, autoOut)
+	}
+	if !strings.Contains(autoOut, `routing install to shared isolated runtime "runtime-noble"`) {
+		t.Fatalf("expected auto-routing message, got:\n%s", autoOut)
+	}
+	if bound := shim.LookupBinding(mgr.Paths.ShimsMapFile(), "modern-tool"); bound != "runtime-noble" {
+		t.Fatalf("LookupBinding(modern-tool) = %q, want runtime-noble", bound)
+	}
+
+	// Compatible older package (GLIBC_2.28 <= host GLIBC_2.30) must stay on host-aware "default".
+	legacyELF := makeSyntheticELFWithGlibc(t, "", "GLIBC_2.28")
+	legacyDeb := makeTestDeb(t, "legacy-tool", "1.0-1", "", map[string]string{
+		"./usr/bin/legacy-tool": string(legacyELF),
+	})
+	legOut, err := runCLI("install", "--skip-scripts", legacyDeb)
+	if err != nil {
+		t.Fatalf("legacy install failed: %v\n%s", err, legOut)
+	}
+	if !strings.Contains(legOut, "into default") {
+		t.Fatalf("expected legacy-tool installed into default host-aware env, got:\n%s", legOut)
+	}
+
+	// Verify resolveCommandEnvLayout routes modern-tool from active "default" to "runtime-noble",
+	// while legacy-tool remains in "default".
+	_, resolvedLayout, err := resolveCommandEnvLayout("", "modern-tool", true)
+	if err != nil {
+		t.Fatalf("resolveCommandEnvLayout(modern-tool): %v", err)
+	}
+	if resolvedLayout.Config.Name != "runtime-noble" || resolvedLayout.Config.Mode != config.ModeIsolated {
+		t.Fatalf("expected routed layout runtime-noble (isolated), got %+v", resolvedLayout.Config)
+	}
+	_, legacyLayout, err := resolveCommandEnvLayout("", "legacy-tool", true)
+	if err != nil {
+		t.Fatalf("resolveCommandEnvLayout(legacy-tool): %v", err)
+	}
+	if legacyLayout.Config.Name != "default" {
+		t.Fatalf("expected legacy-tool on default, got %+v", legacyLayout.Config)
+	}
+}
+
+func TestCLIRuntimeDeltaPackImportAndSelectiveExpose(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("APT_LOCAL_CONFIG_DIR", filepath.Join(base, "cfg"))
+	t.Setenv("APT_LOCAL_CACHE_DIR", filepath.Join(base, "cache"))
+	t.Setenv("APT_LOCAL_DATA_DIR", filepath.Join(base, "data"))
+	t.Setenv("APT_LOCAL_STATE_DIR", filepath.Join(base, "state"))
+
+	runCLI := func(args ...string) (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := buildRootCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	libcBytes := makeSyntheticELFWithGlibc(t, "GLIBC_2.39", "")
+	libcOld := makeTestDebBytes(t, "libc6", "2.39-0ubuntu8", "", map[string]string{
+		"./lib/x86_64-linux-gnu/libc.so.6": string(libcBytes),
+		"./lib64/ld-linux-x86-64.so.2":     "linker",
+	})
+	libcNew := makeTestDebBytes(t, "libc6", "2.40-0ubuntu1", "", map[string]string{
+		"./lib/x86_64-linux-gnu/libc.so.6": string(makeSyntheticELFWithGlibc(t, "GLIBC_2.40", "")),
+		"./lib64/ld-linux-x86-64.so.2":     "linker",
+	})
+	dashDeb := makeTestDebBytes(t, "dash", "0.5.12-6", "libc6 (>= 2.34)", map[string]string{
+		"./bin/sh": "#!/bin/sh\n",
+	})
+	sslOld := makeTestDebBytes(t, "libssl3t64", "3.0.13-1", "libc6 (>= 2.34)", map[string]string{
+		"./usr/lib/x86_64-linux-gnu/libssl.so.3": "v1",
+	})
+	sslNew := makeTestDebBytes(t, "libssl3t64", "3.0.13-2", "libc6 (>= 2.34)", map[string]string{
+		"./usr/lib/x86_64-linux-gnu/libssl.so.3": "v2",
+	})
+	pyTool := makeTestDebBytes(t, "pytool", "3.12-1", "libc6 (>= 2.34), libssl3t64 (>= 3.0.13-2)", map[string]string{
+		"./usr/bin/pytool":   "#!/bin/sh\necho pytool\n",
+		"./usr/bin/pyhelper": "#!/bin/sh\necho pyhelper\n",
+	})
+	badFuture := makeTestDebBytes(t, "future-lib", "1.0-1", "libc6 (>= 2.40)", map[string]string{
+		"./usr/lib/x86_64-linux-gnu/libfuture.so.1": string(makeSyntheticELFWithGlibc(t, "", "GLIBC_2.40")),
+	})
+
+	sumHex := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	makeIdx := func(entries []struct {
+		stanza string
+		data   []byte
+	}) []byte {
+		var txt strings.Builder
+		for _, e := range entries {
+			txt.WriteString(e.stanza)
+			txt.WriteString(fmt.Sprintf("Size: %d\nSHA256: %s\n\n", len(e.data), sumHex(e.data)))
+		}
+		var gzBuf bytes.Buffer
+		gw := gzip.NewWriter(&gzBuf)
+		_, _ = gw.Write([]byte(txt.String()))
+		_ = gw.Close()
+		return gzBuf.Bytes()
+	}
+
+	baseIdx := makeIdx([]struct {
+		stanza string
+		data   []byte
+	}{
+		{"Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\nFilename: pool/libc6_old.deb\n", libcOld},
+		{"Package: dash\nVersion: 0.5.12-6\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\nFilename: pool/dash.deb\n", dashDeb},
+		{"Package: libssl3t64\nVersion: 3.0.13-1\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\nFilename: pool/ssl_old.deb\n", sslOld},
+	})
+	baseRel := fmt.Sprintf("Suite: noble\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n", sumHex(baseIdx), len(baseIdx))
+
+	updateIdx := makeIdx([]struct {
+		stanza string
+		data   []byte
+	}{
+		{"Package: libc6\nVersion: 2.40-0ubuntu1\nArchitecture: amd64\nFilename: pool/libc6_new.deb\n", libcNew},
+		{"Package: dash\nVersion: 0.5.12-6\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\nFilename: pool/dash.deb\n", dashDeb},
+		{"Package: libssl3t64\nVersion: 3.0.13-2\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\nFilename: pool/ssl_new.deb\n", sslNew},
+		{"Package: pytool\nVersion: 3.12-1\nArchitecture: amd64\nDepends: libc6 (>= 2.34), libssl3t64 (>= 3.0.13-2)\nFilename: pool/pytool.deb\n", pyTool},
+		{"Package: future-lib\nVersion: 1.0-1\nArchitecture: amd64\nDepends: libc6 (>= 2.40)\nFilename: pool/future.deb\n", badFuture},
+	})
+	updateRel := fmt.Sprintf("Suite: noble\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n", sumHex(updateIdx), len(updateIdx))
+
+	useUpdated := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dists/noble/Release":
+			if useUpdated {
+				_, _ = w.Write([]byte(updateRel))
+			} else {
+				_, _ = w.Write([]byte(baseRel))
+			}
+		case "/dists/noble/main/binary-amd64/Packages.gz":
+			if useUpdated {
+				_, _ = w.Write(updateIdx)
+			} else {
+				_, _ = w.Write(baseIdx)
+			}
+		case "/pool/libc6_old.deb":
+			_, _ = w.Write(libcOld)
+		case "/pool/libc6_new.deb":
+			_, _ = w.Write(libcNew)
+		case "/pool/dash.deb":
+			_, _ = w.Write(dashDeb)
+		case "/pool/ssl_old.deb":
+			_, _ = w.Write(sslOld)
+		case "/pool/ssl_new.deb":
+			_, _ = w.Write(sslNew)
+		case "/pool/pytool.deb":
+			_, _ = w.Write(pyTool)
+		case "/pool/future.deb":
+			_, _ = w.Write(badFuture)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	emptyDeltaCfg := filepath.Join(base, "empty-delta.list")
+	if err := os.WriteFile(emptyDeltaCfg, []byte("# empty\n"), 0o644); err != nil {
+		t.Fatalf("write empty delta config: %v", err)
+	}
+	baseRT := filepath.Join(base, "glibc-noble.runtime.tar.zst")
+	if out, err := runCLI(
+		"runtime", "pack", "dash", "libssl3t64",
+		"--distro", "noble",
+		"--profile", "minimal",
+		"--delta-config", emptyDeltaCfg,
+		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
+		"--allow-unsigned",
+		"-o", baseRT,
+	); err != nil {
+		t.Fatalf("pack base runtime: %v\n%s", err, out)
+	}
+	if out, err := runCLI("runtime", "import", baseRT, "--skip-scripts"); err != nil {
+		t.Fatalf("import base runtime: %v\n%s", err, out)
+	}
+
+	// Online repo moves forward; build incremental patch against baseRT directly.
+	useUpdated = true
+	patch1 := filepath.Join(base, "pytool.runtime-delta.tar.zst")
+	packOut, err := runCLI(
+		"runtime", "pack",
+		"--against", baseRT,
+		"--delta-config", emptyDeltaCfg,
+		"--expose-shim", "pytool",
+		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
+		"--allow-unsigned",
+		"-o", patch1,
+		"pytool",
+	)
+	if err != nil {
+		t.Fatalf("pack runtime-delta: %v\n%s", err, packOut)
+	}
+	if !strings.Contains(packOut, "Packed incremental runtime patch (2 packages") {
+		t.Fatalf("unexpected delta pack output:\n%s", packOut)
+	}
+
+	// Default import must NOT expose any shims (neither pytool nor pyhelper).
+	impOut, err := runCLI("runtime", "import", patch1, "--skip-scripts")
+	if err != nil {
+		t.Fatalf("import runtime-delta: %v\n%s", err, impOut)
+	}
+	if !strings.Contains(impOut, "Applied incremental runtime patch") {
+		t.Fatalf("unexpected delta import output:\n%s", impOut)
+	}
+	binDir := filepath.Join(base, "data", "bin")
+	if _, err := os.Lstat(filepath.Join(binDir, "pytool")); !os.IsNotExist(err) {
+		t.Fatalf("expected pytool shim NOT exposed by default, err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(binDir, "pyhelper")); !os.IsNotExist(err) {
+		t.Fatalf("expected pyhelper shim NOT exposed by default, err=%v", err)
+	}
+
+	// Selectively expose pytool via runtime expose, then unexpose it.
+	if out, err := runCLI("runtime", "expose", "pytool"); err != nil {
+		t.Fatalf("runtime expose pytool: %v\n%s", err, out)
+	}
+	if _, err := os.Lstat(filepath.Join(binDir, "pytool")); err != nil {
+		t.Fatalf("expected pytool shim exposed after runtime expose: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(binDir, "pyhelper")); !os.IsNotExist(err) {
+		t.Fatalf("expected pyhelper still unexposed, err=%v", err)
+	}
+	if out, err := runCLI("runtime", "unexpose", "pytool"); err != nil {
+		t.Fatalf("runtime unexpose pytool: %v\n%s", err, out)
+	}
+	if _, err := os.Lstat(filepath.Join(binDir, "pytool")); !os.IsNotExist(err) {
+		t.Fatalf("expected pytool shim removed after runtime unexpose, err=%v", err)
+	}
+
+	// Importing with --expose-manifest-shims exposes only pytool (manifest.expose_shims).
+	if out, err := runCLI("runtime", "import", patch1, "--expose-manifest-shims", "--skip-scripts"); err != nil {
+		t.Fatalf("re-import with --expose-manifest-shims: %v\n%s", err, out)
+	}
+	if _, err := os.Lstat(filepath.Join(binDir, "pytool")); err != nil {
+		t.Fatalf("expected pytool shim exposed with --expose-manifest-shims: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(binDir, "pyhelper")); !os.IsNotExist(err) {
+		t.Fatalf("expected pyhelper still NOT exposed, err=%v", err)
+	}
+
+	// Manual apt-local install --env runtime-noble ./manual.deb must still work normally.
+	manualDeb := makeTestDeb(t, "manual-dep", "1.0-1", "libc6 (>= 2.34)", map[string]string{
+		"./usr/bin/manual-dep": "#!/bin/sh\necho manual\n",
+	})
+	if out, err := runCLI("install", "--env", "runtime-noble", "--skip-scripts", manualDeb); err != nil {
+		t.Fatalf("manual install into runtime-noble failed: %v\n%s", err, out)
+	}
+
+	// Requiring locked libc6 >= 2.40 must fail with full rebuild hint.
+	_, err = runCLI(
+		"runtime", "pack",
+		"--against", baseRT,
+		"--delta-config", emptyDeltaCfg,
+		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
+		"--allow-unsigned",
+		"-o", filepath.Join(base, "bad.runtime-delta.tar.zst"),
+		"future-lib",
+	)
+	if err == nil || !strings.Contains(err.Error(), "runtime pack") {
+		t.Fatalf("expected locked core full rebuild guidance error, got: %v", err)
+	}
+}
+
+func TestCLIRuntimeConfigFullAndDeltaPackWithoutAgainst(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("APT_LOCAL_CONFIG_DIR", filepath.Join(base, "cfg"))
+	t.Setenv("APT_LOCAL_CACHE_DIR", filepath.Join(base, "cache"))
+	t.Setenv("APT_LOCAL_DATA_DIR", filepath.Join(base, "data"))
+	t.Setenv("APT_LOCAL_STATE_DIR", filepath.Join(base, "state"))
+
+	runCLI := func(args ...string) (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := buildRootCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	libcELF := makeSyntheticELFWithGlibc(t, "GLIBC_2.39", "")
+	libcDeb := makeTestDebBytes(t, "libc6", "2.39-0ubuntu8", "", map[string]string{
+		"./lib/x86_64-linux-gnu/libc.so.6": string(libcELF),
+		"./lib64/ld-linux-x86-64.so.2":     "#!/bin/sh\n",
+	})
+	dashDeb := makeTestDebBytes(t, "dash", "0.5.12-6", "libc6 (>= 2.38)", map[string]string{
+		"./bin/sh": "#!/bin/sh\n",
+	})
+	extraLibDeb := makeTestDebBytes(t, "libextra1", "1.0-1", "libc6 (>= 2.38)", map[string]string{
+		"./usr/lib/x86_64-linux-gnu/libextra.so.1": "lib",
+	})
+	extraToolDeb := makeTestDebBytes(t, "extratool", "1.0-1", "libextra1, dash", map[string]string{
+		"./usr/bin/extratool":   "#!/bin/sh\necho extratool\n",
+		"./usr/bin/extrahelper": "#!/bin/sh\necho extrahelper\n",
+	})
+
+	sumHex := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	var idxTxt strings.Builder
+	for _, item := range []struct {
+		stanza string
+		data   []byte
+	}{
+		{"Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\nFilename: pool/libc6.deb\n", libcDeb},
+		{"Package: dash\nVersion: 0.5.12-6\nArchitecture: amd64\nDepends: libc6 (>= 2.38)\nFilename: pool/dash.deb\n", dashDeb},
+		{"Package: libextra1\nVersion: 1.0-1\nArchitecture: amd64\nDepends: libc6 (>= 2.38)\nFilename: pool/libextra1.deb\n", extraLibDeb},
+		{"Package: extratool\nVersion: 1.0-1\nArchitecture: amd64\nDepends: libextra1, dash\nFilename: pool/extratool.deb\n", extraToolDeb},
+	} {
+		idxTxt.WriteString(item.stanza)
+		idxTxt.WriteString(fmt.Sprintf("Size: %d\nSHA256: %s\n\n", len(item.data), sumHex(item.data)))
+	}
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(idxTxt.String()))
+	_ = gw.Close()
+	gzBytes := gzBuf.Bytes()
+	relTxt := fmt.Sprintf("Suite: noble\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n", sumHex(gzBytes), len(gzBytes))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dists/noble/Release":
+			_, _ = w.Write([]byte(relTxt))
+		case "/dists/noble/main/binary-amd64/Packages.gz":
+			_, _ = w.Write(gzBytes)
+		case "/pool/libc6.deb":
+			_, _ = w.Write(libcDeb)
+		case "/pool/dash.deb":
+			_, _ = w.Write(dashDeb)
+		case "/pool/libextra1.deb":
+			_, _ = w.Write(extraLibDeb)
+		case "/pool/extratool.deb":
+			_, _ = w.Write(extraToolDeb)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	defCfg := filepath.Join(base, "runtime-default.list")
+	emptyDeltaCfg := filepath.Join(base, "runtime-delta-empty.list")
+	deltaCfg := filepath.Join(base, "runtime-delta.list")
+	if err := os.WriteFile(defCfg, []byte("libc6\ndash\n"), 0o644); err != nil {
+		t.Fatalf("write defCfg: %v", err)
+	}
+	if err := os.WriteFile(emptyDeltaCfg, []byte("# empty\n"), 0o644); err != nil {
+		t.Fatalf("write emptyDeltaCfg: %v", err)
+	}
+	if err := os.WriteFile(deltaCfg, []byte("extratool\n[expose_shims]\nextratool\n"), 0o644); err != nil {
+		t.Fatalf("write deltaCfg: %v", err)
+	}
+
+	// 1) Full pack combining default + delta configs must pack all 4 packages.
+	fullCombined := filepath.Join(base, "combined.runtime.tar.zst")
+	if out, err := runCLI(
+		"runtime", "pack",
+		"--distro", "noble",
+		"--config", defCfg,
+		"--delta-config", deltaCfg,
+		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
+		"--allow-unsigned",
+		"-o", fullCombined,
+	); err != nil {
+		t.Fatalf("full combined runtime pack failed: %v\n%s", err, out)
+	}
+	fullM, err := bundle.Inspect(fullCombined)
+	if err != nil {
+		t.Fatalf("Inspect fullCombined: %v", err)
+	}
+	if len(fullM.Packages) != 4 {
+		t.Fatalf("expected 4 packages in combined full runtime, got %+v", fullM.Packages)
+	}
+
+	// 2) Import base runtime (default config only), then pack --delta WITHOUT --against and import it incrementally.
+	baseOnly := filepath.Join(base, "base.runtime.tar.zst")
+	if out, err := runCLI(
+		"runtime", "pack",
+		"--distro", "noble",
+		"--config", defCfg,
+		"--delta-config", emptyDeltaCfg,
+		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
+		"--allow-unsigned",
+		"-o", baseOnly,
+	); err != nil {
+		t.Fatalf("base runtime pack failed: %v\n%s", err, out)
+	}
+	if out, err := runCLI("runtime", "import", baseOnly, "--skip-scripts"); err != nil {
+		t.Fatalf("import baseOnly failed: %v\n%s", err, out)
+	}
+
+	deltaOnly := filepath.Join(base, "extra.runtime-delta.tar.zst")
+	deltaOut, err := runCLI(
+		"runtime", "pack",
+		"--delta",
+		"--distro", "noble",
+		"--config", defCfg,
+		"--delta-config", deltaCfg,
+		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
+		"--allow-unsigned",
+		"-o", deltaOnly,
+	)
+	if err != nil {
+		t.Fatalf("runtime pack --delta failed: %v\n%s", err, deltaOut)
+	}
+	if !strings.Contains(deltaOut, "Packed incremental runtime patch (2 packages") {
+		t.Fatalf("unexpected delta pack output:\n%s", deltaOut)
+	}
+
+	// Incremental import with --expose-manifest-shims exposes extratool (declared in [expose_shims]) and omits extrahelper.
+	impOut, err := runCLI("runtime", "import", deltaOnly, "--expose-manifest-shims", "--skip-scripts")
+	if err != nil {
+		t.Fatalf("incremental import failed: %v\n%s", err, impOut)
+	}
+	if !strings.Contains(impOut, "Applied incremental runtime patch") {
+		t.Fatalf("unexpected incremental import output:\n%s", impOut)
+	}
+	binDir := filepath.Join(base, "data", "bin")
+	if _, err := os.Lstat(filepath.Join(binDir, "extratool")); err != nil {
+		t.Fatalf("expected extratool shim exposed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(binDir, "extrahelper")); !os.IsNotExist(err) {
+		t.Fatalf("expected extrahelper NOT exposed, err=%v", err)
 	}
 }

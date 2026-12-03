@@ -93,3 +93,105 @@ func TestResolveHostAwareAndGlibcGuard(t *testing.T) {
 		t.Fatalf("expected GLIBC ABI conflict, got %+v", badPlan)
 	}
 }
+
+func TestResolveLockedCoreAndNonCoreUpgrade(t *testing.T) {
+	basePkgs := map[string]db.InstalledPackage{
+		"libc6": {
+			Source: "host",
+			Meta:   deb.PackageMeta{Package: "libc6", Version: "2.39-0ubuntu8", Architecture: "amd64"},
+		},
+		"libssl3t64": {
+			Source: "host",
+			Meta:   deb.PackageMeta{Package: "libssl3t64", Version: "3.0.13-0ubuntu3.1", Architecture: "amd64"},
+		},
+	}
+	locked := map[string]bool{"libc6": true}
+
+	pool := []Candidate{
+		{
+			DebPath: "libc6-new.deb",
+			Meta:    deb.PackageMeta{Package: "libc6", Version: "2.40-0ubuntu1", Architecture: "amd64"},
+		},
+		{
+			DebPath: "libssl3t64-new.deb",
+			Meta: deb.PackageMeta{
+				Package:      "libssl3t64",
+				Version:      "3.0.13-0ubuntu3.5",
+				Architecture: "amd64",
+				Breaks:       []deb.DepClause{{{Name: "libssl3t64", Op: "<<", Version: "3.0.13-0ubuntu3.5"}}},
+			},
+		},
+		{
+			DebPath: "pytool.deb",
+			Meta: deb.PackageMeta{
+				Package:      "pytool",
+				Version:      "1.0-1",
+				Architecture: "amd64",
+				Depends: []deb.DepClause{
+					{{Name: "libc6", Op: ">=", Version: "2.38"}},
+					{{Name: "libssl3t64", Op: ">=", Version: "3.0.13-0ubuntu3.5"}},
+				},
+			},
+		},
+		{
+			DebPath: "needs-new-libc.deb",
+			Meta: deb.PackageMeta{
+				Package:      "needs-new-libc",
+				Version:      "1.0-1",
+				Architecture: "amd64",
+				Depends:      []deb.DepClause{{{Name: "libc6", Op: ">=", Version: "2.40"}}},
+			},
+		},
+		{
+			DebPath: "breaks-libc.deb",
+			Meta: deb.PackageMeta{
+				Package:      "breaks-libc",
+				Version:      "1.0-1",
+				Architecture: "amd64",
+				Breaks:       []deb.DepClause{{{Name: "libc6", Op: "<<", Version: "2.40"}}},
+			},
+		},
+	}
+
+	// Non-core libssl3t64 should be upgraded while locked libc6 is reused.
+	okPlan := Resolve([]string{"pytool"}, Options{
+		TargetArch:         "amd64",
+		HostPkgs:           basePkgs,
+		Pool:               pool,
+		LockedPkgs:         locked,
+		SkipInstalledRoots: true,
+		CheckHostConflicts: true,
+	})
+	if !okPlan.OK() {
+		t.Fatalf("expected clean delta plan with non-core upgrade, got missing=%v conflicts=%v", okPlan.Missing, okPlan.Conflicts)
+	}
+	if len(okPlan.InstallOrder) != 2 || okPlan.InstallOrder[0].Meta.Package != "libssl3t64" || okPlan.InstallOrder[1].Meta.Package != "pytool" {
+		t.Fatalf("unexpected install order: %+v", okPlan.InstallOrder)
+	}
+
+	// Requiring newer locked libc6 must fail with NeedsFullRebuild.
+	lockPlan := Resolve([]string{"needs-new-libc"}, Options{
+		TargetArch:         "amd64",
+		HostPkgs:           basePkgs,
+		Pool:               pool,
+		LockedPkgs:         locked,
+		SkipInstalledRoots: true,
+		CheckHostConflicts: true,
+	})
+	if lockPlan.OK() || !lockPlan.NeedsFullRebuild() {
+		t.Fatalf("expected locked core rebuild error, got %+v", lockPlan)
+	}
+
+	// Breaking locked libc6 must also fail with NeedsFullRebuild.
+	breakPlan := Resolve([]string{"breaks-libc"}, Options{
+		TargetArch:         "amd64",
+		HostPkgs:           basePkgs,
+		Pool:               pool,
+		LockedPkgs:         locked,
+		SkipInstalledRoots: true,
+		CheckHostConflicts: true,
+	})
+	if breakPlan.OK() || !breakPlan.NeedsFullRebuild() {
+		t.Fatalf("expected locked core Breaks error, got %+v", breakPlan)
+	}
+}

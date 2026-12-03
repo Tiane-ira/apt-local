@@ -62,9 +62,32 @@ func RunScript(ctx context.Context, backend aptruntime.Backend, layout config.En
 		return err
 	}
 
+	// In isolated mode, mirror <env>/db/status to <rootfs>/var/lib/dpkg/status so dpkg-query
+	// inside maintainer scripts (e.g. emacsen-common, ucf) sees unpacked/installed packages.
+	if layout.Config.Mode == config.ModeIsolated {
+		syncGuestDpkgStatus(layout)
+	}
+
+	// Copy debconf auxiliary files (.templates, .config) from layout.InfoDir into guest /var/lib/dpkg/info
+	// so /usr/share/debconf/frontend finds templates and config scripts automatically.
+	for _, aux := range []struct {
+		ext  string
+		mode os.FileMode
+	}{
+		{".templates", 0o644},
+		{".config", 0o755},
+	} {
+		srcAux := filepath.Join(layout.InfoDir, pkgName+aux.ext)
+		if data, err := os.ReadFile(srcAux); err == nil && len(data) > 0 {
+			_ = os.WriteFile(filepath.Join(guestInfoDir, pkgName+aux.ext), data, aux.mode)
+		}
+	}
+
 	guestScriptPath := dpkgInfoGuestDir + "/" + pkgName + "." + phase
 	envVars := []string{
 		"DEBIAN_FRONTEND=noninteractive",
+		"LC_ALL=C",
+		"LANG=C",
 		"DPKG_MAINTSCRIPT_PACKAGE=" + pkgName,
 		"DPKG_MAINTSCRIPT_NAME=" + phase,
 		"DPKG_MAINTSCRIPT_ARCH=" + layout.Config.Arch,
@@ -72,6 +95,7 @@ func RunScript(ctx context.Context, backend aptruntime.Backend, layout config.En
 		"PATH=" + MaintShimsGuestDir + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 	}
 
+	aptruntime.Debugf("maintainer script %s.%s args=%v backend=%s", pkgName, phase, args, backend.Name())
 	code, err := backend.Exec(ctx, aptruntime.ExecSpec{
 		Layout:  layout,
 		Command: guestScriptPath,
@@ -114,4 +138,14 @@ func RunPostInstallTriggers(ctx context.Context, backend aptruntime.Backend, lay
 			})
 		}
 	}
+}
+
+func syncGuestDpkgStatus(layout config.EnvLayout) {
+	data, err := os.ReadFile(filepath.Join(layout.DBDir, "status"))
+	if err != nil {
+		return
+	}
+	guestStatus := filepath.Join(layout.RootFS, "var", "lib", "dpkg", "status")
+	_ = os.MkdirAll(filepath.Dir(guestStatus), 0o755)
+	_ = os.WriteFile(guestStatus, data, 0o644)
 }

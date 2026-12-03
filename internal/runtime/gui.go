@@ -1,11 +1,22 @@
 package runtime
 
 import (
+	"bufio"
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/apt-local/apt-local/internal/config"
 )
+
+// HostFontMount describes a host font directory exposed inside the virtual runtime.
+type HostFontMount struct {
+	HostPath  string
+	GuestPath string
+}
 
 // DBusUnixSocketPath extracts the local unix socket path from DBUS_SESSION_BUS_ADDRESS,
 // e.g. "unix:path=/run/user/1000/bus,guid=..." -> "/run/user/1000/bus".
@@ -46,22 +57,344 @@ func GUIEnvVars() []string {
 	return out
 }
 
-// AdjustGUIArgs appends --no-sandbox for Chromium/Electron apps when running under backends
-// that cannot execute SUID chrome-sandbox (e.g. PRoot or APT_LOCAL_GUI_NO_SANDBOX=1).
-func AdjustGUIArgs(command string, args []string, backendName string) []string {
-	if backendName != "proot" && os.Getenv("APT_LOCAL_GUI_NO_SANDBOX") != "1" {
-		return args
-	}
+// HasDisplaySession reports whether an X11 or Wayland display session is active in the environment.
+func HasDisplaySession() bool {
+	return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
+}
+
+func isRootFakedBackend(backendName string) bool {
+	return backendName == "proot" || strings.HasPrefix(backendName, "userns")
+}
+
+func isKnownChromiumBasename(command string) bool {
 	base := strings.ToLower(filepath.Base(command))
 	chromiumLike := []string{
-		"chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
-		"code", "electron", "microsoft-edge", "brave-browser",
+		"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome",
+		"code", "code-insiders", "codium", "electron", "microsoft-edge", "microsoft-edge-stable",
+		"brave-browser", "utools", "obsidian", "qq", "linuxqq", "wechat", "feishu",
+		"discord", "slack", "postman", "dingtalk",
 	}
-	if !slices.Contains(chromiumLike, base) {
+	return slices.Contains(chromiumLike, base)
+}
+
+// AdjustGUIArgs appends --no-sandbox for known Chromium/Electron apps when running under
+// backends where geteuid() == 0 (userns/proot) or when APT_LOCAL_GUI_NO_SANDBOX=1.
+func AdjustGUIArgs(command string, args []string, backendName string) []string {
+	return AdjustGUIArgsWithLayout(config.EnvLayout{}, command, args, backendName)
+}
+
+// AdjustGUIArgsWithLayout appends --no-sandbox for Chromium/Electron apps (detected by name
+// or bundle layout inside rootfs) when running under uid=0 backends (userns/proot).
+func AdjustGUIArgsWithLayout(layout config.EnvLayout, command string, args []string, backendName string) []string {
+	override := strings.TrimSpace(os.Getenv("APT_LOCAL_GUI_NO_SANDBOX"))
+	if override == "0" {
+		return args
+	}
+	if !isRootFakedBackend(backendName) && override != "1" {
+		return args
+	}
+	if !IsChromiumOrElectronCommand(layout, command) {
 		return args
 	}
 	if slices.Contains(args, "--no-sandbox") {
 		return args
 	}
 	return append([]string{"--no-sandbox"}, args...)
+}
+
+// IsChromiumOrElectronCommand reports whether command resolves to a Chromium or Electron binary.
+func IsChromiumOrElectronCommand(layout config.EnvLayout, command string) bool {
+	if command == "" {
+		return false
+	}
+	if isKnownChromiumBasename(command) {
+		return true
+	}
+	if layout.RootFS == "" {
+		return false
+	}
+
+	resolved := resolveCommandPathForInspect(layout, command)
+	if resolved == "" {
+		return false
+	}
+	if dirHasChromiumMarkers(filepath.Dir(resolved)) {
+		return true
+	}
+	if wrapped := extractWrappedAbsExec(resolved); wrapped != "" {
+		wrappedHost := resolveVirtualPathForInspect(layout, wrapped)
+		if wrappedHost != "" && dirHasChromiumMarkers(filepath.Dir(wrappedHost)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ShouldAutoEnableGUI reports whether launching command should automatically enable GUI passthrough.
+func ShouldAutoEnableGUI(layout config.EnvLayout, command string) bool {
+	if IsChromiumOrElectronCommand(layout, command) {
+		return true
+	}
+	if layout.RootFS == "" || command == "" {
+		return false
+	}
+	appsDir := filepath.Join(layout.RootFS, "usr", "share", "applications")
+	entries, err := os.ReadDir(appsDir)
+	if err != nil {
+		return false
+	}
+	cmdBase := filepath.Base(command)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".desktop") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(appsDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		if desktopReferencesCommand(string(data), command, cmdBase) {
+			return true
+		}
+	}
+	return false
+}
+
+func desktopReferencesCommand(content, command, cmdBase string) bool {
+	scanner := bufio.NewScanner(strings.NewReader(content))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "Exec=") {
+			continue
+		}
+		execVal := strings.TrimSpace(strings.TrimPrefix(line, "Exec="))
+		fields := strings.Fields(execVal)
+		for _, f := range fields {
+			clean := strings.Trim(f, `"'`)
+			if clean == "" || strings.HasPrefix(clean, "%") {
+				continue
+			}
+			if strings.Contains(clean, "=") && !strings.HasPrefix(clean, "/") {
+				continue
+			}
+			if clean == "env" {
+				continue
+			}
+			return clean == command || filepath.Base(clean) == cmdBase
+		}
+	}
+	return false
+}
+
+func resolveCommandPathForInspect(layout config.EnvLayout, command string) string {
+	allowHost := layout.Config.Mode != config.ModeIsolated
+	if strings.HasPrefix(command, "/") {
+		return resolveVirtualPathForInspect(layout, command)
+	}
+	searchDirs := []string{"/usr/bin", "/usr/local/bin", "/bin", "/usr/games"}
+	for _, dir := range searchDirs {
+		guest := dir + "/" + command
+		if p := resolveVirtualPathForInspect(layout, guest); p != "" {
+			return p
+		}
+	}
+	if allowHost {
+		for _, dir := range searchDirs {
+			candidate := filepath.Join(dir, command)
+			if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
+func resolveVirtualPathForInspect(layout config.EnvLayout, guestPath string) string {
+	allowHost := layout.Config.Mode != config.ModeIsolated
+	cur := guestPath
+	for depth := 0; depth < 8; depth++ {
+		var hostPath string
+		if strings.HasPrefix(cur, "/") {
+			inRoot := filepath.Join(layout.RootFS, filepath.FromSlash(strings.TrimPrefix(cur, "/")))
+			if _, err := os.Lstat(inRoot); err == nil {
+				hostPath = inRoot
+			} else if allowHost {
+				if _, err := os.Lstat(cur); err == nil {
+					hostPath = cur
+				}
+			}
+		} else {
+			hostPath = cur
+		}
+		if hostPath == "" {
+			return ""
+		}
+		info, err := os.Lstat(hostPath)
+		if err != nil {
+			return ""
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return hostPath
+		}
+		target, err := os.Readlink(hostPath)
+		if err != nil {
+			return hostPath
+		}
+		if strings.HasPrefix(target, "/") {
+			cur = target
+		} else {
+			cur = filepath.ToSlash(filepath.Join(filepath.Dir(cur), target))
+		}
+	}
+	return ""
+}
+
+func dirHasChromiumMarkers(dir string) bool {
+	markers := []string{
+		"chrome-sandbox",
+		"icudtl.dat",
+		"v8_context_snapshot.bin",
+		"snapshot_blob.bin",
+		"chrome_100_percent.pak",
+		"resources.pak",
+		filepath.Join("resources", "app.asar"),
+		filepath.Join("resources", "app"),
+	}
+	for _, m := range markers {
+		if _, err := os.Stat(filepath.Join(dir, m)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func extractWrappedAbsExec(scriptPath string) string {
+	info, err := os.Stat(scriptPath)
+	if err != nil || info.IsDir() || info.Size() > 8192 {
+		return ""
+	}
+	data, err := os.ReadFile(scriptPath)
+	if err != nil || !bytes.HasPrefix(data, []byte("#!")) {
+		return ""
+	}
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		for _, tok := range strings.Fields(line) {
+			clean := strings.Trim(tok, `"'`)
+			if strings.HasPrefix(clean, "/opt/") || strings.HasPrefix(clean, "/usr/lib/") || strings.HasPrefix(clean, "/usr/share/") {
+				return clean
+			}
+		}
+	}
+	return ""
+}
+
+// CollectHostFontMounts returns host font directories that should be mounted into the environment
+// so isolated runtimes and WSL2 sessions can render CJK/system fonts cleanly.
+func CollectHostFontMounts(mode string) []HostFontMount {
+	return collectHostFontMountsWithStat(mode, func(p string) bool {
+		info, err := os.Stat(p)
+		return err == nil && info.IsDir()
+	})
+}
+
+func collectHostFontMountsWithStat(mode string, isDir func(string) bool) []HostFontMount {
+	var mounts []HostFontMount
+	if mode == config.ModeIsolated {
+		if isDir("/usr/share/fonts") {
+			mounts = append(mounts, HostFontMount{
+				HostPath:  "/usr/share/fonts",
+				GuestPath: "/run/apt-local-fonts/host",
+			})
+		}
+		if isDir("/usr/local/share/fonts") {
+			mounts = append(mounts, HostFontMount{
+				HostPath:  "/usr/local/share/fonts",
+				GuestPath: "/run/apt-local-fonts/host-local",
+			})
+		}
+	}
+	if isDir("/mnt/c/Windows/Fonts") {
+		mounts = append(mounts, HostFontMount{
+			HostPath:  "/mnt/c/Windows/Fonts",
+			GuestPath: "/run/apt-local-fonts/windows",
+		})
+	}
+	return mounts
+}
+
+// PrepareFontconfig creates mountpoint stubs in runDir and writes apt-local-fonts.conf
+// referencing both standard system fontconfig rules and mounted host/Windows font paths.
+func PrepareFontconfig(runDir, guestRunDir string, mounts []HostFontMount) (string, error) {
+	if runDir == "" || len(mounts) == 0 {
+		return "", nil
+	}
+	if guestRunDir == "" {
+		guestRunDir = "/run"
+	}
+
+	var buf strings.Builder
+	buf.WriteString("<?xml version=\"1.0\"?>\n")
+	buf.WriteString("<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n")
+	buf.WriteString("<fontconfig>\n")
+	buf.WriteString("  <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>\n")
+	buf.WriteString("  <dir>/usr/share/fonts</dir>\n")
+	buf.WriteString("  <dir>/usr/local/share/fonts</dir>\n")
+	buf.WriteString("  <dir prefix=\"xdg\">fonts</dir>\n")
+	for _, m := range mounts {
+		rel := strings.TrimPrefix(m.GuestPath, "/run/")
+		if rel != m.GuestPath {
+			_ = os.MkdirAll(filepath.Join(runDir, filepath.FromSlash(rel)), 0o755)
+		}
+		buf.WriteString(fmt.Sprintf("  <dir>%s</dir>\n", xmlEscapeText(m.GuestPath)))
+	}
+	buf.WriteString("  <cachedir>/var/cache/fontconfig</cachedir>\n")
+	buf.WriteString("  <cachedir prefix=\"xdg\">fontconfig</cachedir>\n")
+	buf.WriteString("</fontconfig>\n")
+
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		return "", fmt.Errorf("create run dir for fontconfig: %w", err)
+	}
+	hostConf := filepath.Join(runDir, "apt-local-fonts.conf")
+	if err := os.WriteFile(hostConf, []byte(buf.String()), 0o644); err != nil {
+		return "", fmt.Errorf("write fontconfig file: %w", err)
+	}
+	return filepath.ToSlash(filepath.Join(guestRunDir, "apt-local-fonts.conf")), nil
+}
+
+func appendFontconfigEnv(layout config.EnvLayout, extraEnv []string, guestRunDir string, isPrefix bool) []string {
+	if os.Getenv("FONTCONFIG_FILE") != "" || hasEnvKey(extraEnv, "FONTCONFIG_FILE") {
+		return extraEnv
+	}
+	var mounts []HostFontMount
+	if isPrefix {
+		if info, err := os.Stat("/mnt/c/Windows/Fonts"); err == nil && info.IsDir() {
+			mounts = []HostFontMount{{
+				HostPath:  "/mnt/c/Windows/Fonts",
+				GuestPath: "/mnt/c/Windows/Fonts",
+			}}
+		}
+		guestRunDir = layout.RunDir
+	} else {
+		mounts = CollectHostFontMounts(layout.Config.Mode)
+	}
+	confPath, err := PrepareFontconfig(layout.RunDir, guestRunDir, mounts)
+	if err != nil || confPath == "" {
+		return extraEnv
+	}
+	return append(extraEnv, "FONTCONFIG_FILE="+confPath)
+}
+
+func xmlEscapeText(s string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		"\"", "&quot;",
+		"'", "&apos;",
+	)
+	return r.Replace(s)
 }

@@ -4,4 +4,6 @@ internal/assets/amd64/*.zst
 *.deb
 *.snap
 *.bundle.tar.zst
+*.runtime.tar.zst
+*.runtime-delta.tar.zst
 dist/

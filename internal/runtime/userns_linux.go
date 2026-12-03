@@ -48,8 +48,9 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	extraEnv := append([]string(nil), spec.EnvVars...)
 	if spec.GUIPassthrough {
 		extraEnv = append(GUIEnvVars(), extraEnv...)
-		spec.Args = AdjustGUIArgs(spec.Command, spec.Args, u.Name())
+		extraEnv = appendFontconfigEnv(spec.Layout, extraEnv, "/run", false)
 	}
+	spec.Args = AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, u.Name())
 
 	payload, err := json.Marshal(spec)
 	if err != nil {
@@ -66,6 +67,7 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(BuildChildEnv(spec.Layout, extraEnv), internalSpecEnv+"="+string(payload))
+	Debugf("userns (%s) exec cmd=%q args=%v env=%s mode=%s", u.Name(), spec.Command, spec.Args, spec.Layout.Config.Name, spec.Layout.Config.Mode)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags: syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
 		UidMappings: []syscall.SysProcIDMap{
@@ -210,12 +212,14 @@ func setupHostAwareRoot(stage string, layout config.EnvLayout, useKernelOvl bool
 				if tryKernelOverlay(hostPath, userPath, stagePath, workDir) {
 					continue
 				}
+				Debugf("userns overlayfs failed for /%s, trying fallback", name)
 			}
 			if fuseOverlayBin != "" {
 				fCmd := exec.Command(fuseOverlayBin, "-o", opts, stagePath)
 				if err := fCmd.Run(); err == nil {
 					continue
 				}
+				Debugf("userns fuse-overlayfs failed for /%s, trying fallback", name)
 			}
 			if useKernelOvl {
 				if err := setupSubdirOverlay(hostPath, userPath, stagePath, layout.WorkDir, name); err == nil {
@@ -468,6 +472,10 @@ func mountRuntimeDirs(stage string, spec ExecSpec) error {
 				bindFileIfPresent("/etc/machine-id", filepath.Join(stage, "etc", "machine-id"))
 			}
 		}
+		for _, fm := range CollectHostFontMounts(spec.Layout.Config.Mode) {
+			bindDirReadOnlyIfPresent(fm.HostPath, filepath.Join(stage, strings.TrimPrefix(fm.GuestPath, "/")))
+		}
+		bindDirReadOnlyIfPresent("/mnt/c/Windows/Fonts", filepath.Join(stage, "mnt", "c", "Windows", "Fonts"))
 	}
 
 	return nil
@@ -505,6 +513,17 @@ func bindDirIfPresent(src, dst string) {
 		return
 	}
 	_ = syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, "")
+}
+
+func bindDirReadOnlyIfPresent(src, dst string) {
+	info, err := os.Stat(src)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return
+	}
+	_ = bindReadOnly(src, dst)
 }
 
 func bindFileIfPresent(src, dst string) {

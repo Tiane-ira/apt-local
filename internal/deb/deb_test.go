@@ -173,3 +173,120 @@ func TestCompareGlibcTagsAndVerneed(t *testing.T) {
 		t.Fatalf("parseVerneed = %v, want [GLIBC_2.34 GLIBC_2.2.5]", got)
 	}
 }
+
+func buildDebWithTarEntries(t *testing.T, pkg string, writeEntries func(tw *tar.Writer)) string {
+	t.Helper()
+	var ctrlBuf bytes.Buffer
+	cgw := gzip.NewWriter(&ctrlBuf)
+	ctw := tar.NewWriter(cgw)
+	ctrl := "Package: " + pkg + "\nVersion: 1.0\nArchitecture: amd64\n"
+	_ = ctw.WriteHeader(&tar.Header{Name: "./control", Mode: 0o644, Size: int64(len(ctrl))})
+	_, _ = ctw.Write([]byte(ctrl))
+	_ = ctw.Close()
+	_ = cgw.Close()
+
+	var dataBuf bytes.Buffer
+	dgw := gzip.NewWriter(&dataBuf)
+	dtw := tar.NewWriter(dgw)
+	writeEntries(dtw)
+	_ = dtw.Close()
+	_ = dgw.Close()
+
+	raw, err := BuildAr([]ArMember{
+		{Name: "debian-binary", Data: []byte("2.0\n")},
+		{Name: "control.tar.gz", Data: ctrlBuf.Bytes()},
+		{Name: "data.tar.gz", Data: dataBuf.Bytes()},
+	})
+	if err != nil {
+		t.Fatalf("BuildAr: %v", err)
+	}
+	out := filepath.Join(t.TempDir(), pkg+".deb")
+	if err := os.WriteFile(out, raw, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	return out
+}
+
+func TestExtractDataUsrmergeAndAbsoluteSymlinkSandbox(t *testing.T) {
+	tmp := t.TempDir()
+	probeA := filepath.Join(tmp, "probe-dst")
+	probeB := filepath.Join(tmp, "probe-link")
+	_ = os.MkdirAll(probeA, 0o755)
+	if err := os.Symlink(probeA, probeB); err != nil {
+		t.Skipf("symlinks not supported in current environment: %v", err)
+	}
+
+	// Package 1 extracts file into /lib/x86_64-linux-gnu/libc.so.6 before /lib symlink exists.
+	pkg1 := buildDebWithTarEntries(t, "libc6-pre", func(tw *tar.Writer) {
+		body := []byte("libc-payload")
+		_ = tw.WriteHeader(&tar.Header{Name: "./lib/x86_64-linux-gnu/libc.so.6", Mode: 0o644, Size: int64(len(body))})
+		_, _ = tw.Write(body)
+	})
+
+	// Package 2 creates /lib -> /usr/lib absolute symlink (usrmerge style).
+	pkg2 := buildDebWithTarEntries(t, "base-files", func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: "./usr/lib", Typeflag: tar.TypeDir, Mode: 0o755})
+		_ = tw.WriteHeader(&tar.Header{Name: "./lib", Typeflag: tar.TypeSymlink, Linkname: "/usr/lib", Mode: 0o777})
+	})
+
+	// Package 3 writes a directory entry and file through /lib after symlink exists.
+	pkg3 := buildDebWithTarEntries(t, "libm-post", func(tw *tar.Writer) {
+		body := []byte("libm-payload")
+		_ = tw.WriteHeader(&tar.Header{Name: "./lib", Typeflag: tar.TypeDir, Mode: 0o755})
+		_ = tw.WriteHeader(&tar.Header{Name: "./lib/x86_64-linux-gnu/libm.so.6", Mode: 0o644, Size: int64(len(body))})
+		_, _ = tw.Write(body)
+	})
+
+	rootfs := filepath.Join(tmp, "rootfs")
+	if _, err := ExtractData(pkg1, rootfs); err != nil {
+		t.Fatalf("ExtractData pkg1: %v", err)
+	}
+	if _, err := ExtractData(pkg2, rootfs); err != nil {
+		t.Fatalf("ExtractData pkg2: %v", err)
+	}
+	if _, err := ExtractData(pkg3, rootfs); err != nil {
+		t.Fatalf("ExtractData pkg3: %v", err)
+	}
+
+	got1, err := os.ReadFile(filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu", "libc.so.6"))
+	if err != nil || string(got1) != "libc-payload" {
+		t.Fatalf("expected libc.so.6 merged into usr/lib, got (%q, %v)", string(got1), err)
+	}
+	got2, err := os.ReadFile(filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu", "libm.so.6"))
+	if err != nil || string(got2) != "libm-payload" {
+		t.Fatalf("expected libm.so.6 resolved inside rootfs usr/lib, got (%q, %v)", string(got2), err)
+	}
+}
+
+func TestInspectControlReader(t *testing.T) {
+	controlTxt := "Package: libfoo1\n" +
+		"Version: 2.1-1\n" +
+		"Architecture: amd64\n" +
+		"Provides: libfoo-abi (= 2)\n" +
+		"Depends: libc6 (>= 2.34)\n"
+	controlTar := buildTarGz(t, map[string]string{
+		"./control": controlTxt,
+	})
+	dataTar := buildTarZst(t, map[string]string{
+		"./usr/lib/x86_64-linux-gnu/libfoo.so.1": "dummy",
+	})
+	debBytes, err := BuildAr([]ArMember{
+		{Name: "debian-binary", Data: []byte("2.0\n")},
+		{Name: "control.tar.gz", Data: controlTar},
+		{Name: "data.tar.zst", Data: dataTar},
+	})
+	if err != nil {
+		t.Fatalf("BuildAr: %v", err)
+	}
+
+	pkg, err := InspectControlReader(bytes.NewReader(debBytes))
+	if err != nil {
+		t.Fatalf("InspectControlReader: %v", err)
+	}
+	if pkg.Control.Meta.Package != "libfoo1" || pkg.Control.Meta.Version != "2.1-1" {
+		t.Fatalf("unexpected meta: %+v", pkg.Control.Meta)
+	}
+	if len(pkg.Control.Meta.Provides) != 1 || pkg.Control.Meta.Provides[0][0].Name != "libfoo-abi" {
+		t.Fatalf("expected Provides libfoo-abi, got %+v", pkg.Control.Meta.Provides)
+	}
+}

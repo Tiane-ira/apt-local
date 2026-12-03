@@ -37,8 +37,10 @@ func InstallMaintainerShims(shimDir string) error {
 		"addgroup":         "scripts/user-noop",
 		"useradd":          "scripts/user-noop",
 		"groupadd":         "scripts/user-noop",
-		"systemd-tmpfiles": "scripts/system-noop",
-		"update-initramfs": "scripts/system-noop",
+		"systemd-tmpfiles":  "scripts/system-noop",
+		"update-initramfs":  "scripts/system-noop",
+		"shadowconfig":      "scripts/system-noop",
+		"dpkg-statoverride": "scripts/system-noop",
 	}
 
 	for dstName, srcPath := range mapping {

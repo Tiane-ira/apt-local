@@ -11,12 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
@@ -52,42 +54,98 @@ type ClientOptions struct {
 	KeyringPaths  []string
 	AllowUnsigned bool
 	InsecureTLS   bool
+	ListsCacheDir string
+	Logf          func(format string, args ...any)
 }
 
 // PresetSources returns standard Debian/Ubuntu amd64 repository sources for a given codename.
 func PresetSources(distro string) ([]Source, error) {
-	switch strings.ToLower(strings.TrimSpace(distro)) {
+	return PresetSourcesWithOptions(distro, "", false)
+}
+
+// PresetSourcesWithOptions returns standard Debian/Ubuntu amd64 sources.
+// By default (mirror == "" or "tuna") it prioritizes the Tsinghua TUNA mirror for fast downloads;
+// pass mirror="official" for upstream Debian/Ubuntu origins or a custom base URL.
+func PresetSourcesWithOptions(distro, mirror string, mainOnly bool) ([]Source, error) {
+	d := strings.ToLower(strings.TrimSpace(distro))
+	m := strings.TrimRight(strings.TrimSpace(mirror), "/")
+
+	debianURI := "https://mirrors.tuna.tsinghua.edu.cn/debian"
+	debianSecURI := "https://mirrors.tuna.tsinghua.edu.cn/debian-security"
+	ubuntuURI := "https://mirrors.tuna.tsinghua.edu.cn/ubuntu"
+	ubuntuSecURI := "https://mirrors.tuna.tsinghua.edu.cn/ubuntu"
+
+	switch strings.ToLower(m) {
+	case "", "tuna":
+		// Default Tsinghua TUNA mirror.
+	case "official", "upstream":
+		debianURI = "http://deb.debian.org/debian"
+		debianSecURI = "http://security.debian.org/debian-security"
+		ubuntuURI = "http://archive.ubuntu.com/ubuntu"
+		ubuntuSecURI = "http://security.ubuntu.com/ubuntu"
+	default:
+		debianURI = m
+		debianSecURI = m
+		ubuntuURI = m
+		ubuntuSecURI = m
+	}
+
+	switch d {
 	case "bookworm":
+		comps := []string{"main", "contrib", "non-free-firmware"}
+		if mainOnly {
+			comps = []string{"main"}
+		}
 		return []Source{
-			{URI: "http://deb.debian.org/debian", Suite: "bookworm", Components: []string{"main", "contrib", "non-free-firmware"}, Arch: "amd64"},
-			{URI: "http://deb.debian.org/debian", Suite: "bookworm-updates", Components: []string{"main", "contrib", "non-free-firmware"}, Arch: "amd64"},
-			{URI: "http://security.debian.org/debian-security", Suite: "bookworm-security", Components: []string{"main", "contrib", "non-free-firmware"}, Arch: "amd64"},
+			{URI: debianURI, Suite: "bookworm", Components: comps, Arch: "amd64"},
+			{URI: debianURI, Suite: "bookworm-updates", Components: comps, Arch: "amd64"},
+			{URI: debianSecURI, Suite: "bookworm-security", Components: comps, Arch: "amd64"},
 		}, nil
 	case "bullseye":
+		comps := []string{"main", "contrib"}
+		if mainOnly {
+			comps = []string{"main"}
+		}
 		return []Source{
-			{URI: "http://deb.debian.org/debian", Suite: "bullseye", Components: []string{"main", "contrib"}, Arch: "amd64"},
-			{URI: "http://security.debian.org/debian-security", Suite: "bullseye-security", Components: []string{"main", "contrib"}, Arch: "amd64"},
+			{URI: debianURI, Suite: "bullseye", Components: comps, Arch: "amd64"},
+			{URI: debianSecURI, Suite: "bullseye-security", Components: comps, Arch: "amd64"},
 		}, nil
 	case "trixie":
+		comps := []string{"main", "contrib", "non-free-firmware"}
+		if mainOnly {
+			comps = []string{"main"}
+		}
 		return []Source{
-			{URI: "http://deb.debian.org/debian", Suite: "trixie", Components: []string{"main", "contrib", "non-free-firmware"}, Arch: "amd64"},
+			{URI: debianURI, Suite: "trixie", Components: comps, Arch: "amd64"},
 		}, nil
 	case "jammy":
+		comps := []string{"main", "universe", "restricted", "multiverse"}
+		if mainOnly {
+			comps = []string{"main"}
+		}
 		return []Source{
-			{URI: "http://archive.ubuntu.com/ubuntu", Suite: "jammy", Components: []string{"main", "universe", "restricted", "multiverse"}, Arch: "amd64"},
-			{URI: "http://archive.ubuntu.com/ubuntu", Suite: "jammy-updates", Components: []string{"main", "universe", "restricted", "multiverse"}, Arch: "amd64"},
-			{URI: "http://security.ubuntu.com/ubuntu", Suite: "jammy-security", Components: []string{"main", "universe", "restricted", "multiverse"}, Arch: "amd64"},
+			{URI: ubuntuURI, Suite: "jammy", Components: comps, Arch: "amd64"},
+			{URI: ubuntuURI, Suite: "jammy-updates", Components: comps, Arch: "amd64"},
+			{URI: ubuntuSecURI, Suite: "jammy-security", Components: comps, Arch: "amd64"},
 		}, nil
 	case "noble":
+		comps := []string{"main", "universe", "restricted", "multiverse"}
+		if mainOnly {
+			comps = []string{"main"}
+		}
 		return []Source{
-			{URI: "http://archive.ubuntu.com/ubuntu", Suite: "noble", Components: []string{"main", "universe", "restricted", "multiverse"}, Arch: "amd64"},
-			{URI: "http://archive.ubuntu.com/ubuntu", Suite: "noble-updates", Components: []string{"main", "universe", "restricted", "multiverse"}, Arch: "amd64"},
-			{URI: "http://security.ubuntu.com/ubuntu", Suite: "noble-security", Components: []string{"main", "universe", "restricted", "multiverse"}, Arch: "amd64"},
+			{URI: ubuntuURI, Suite: "noble", Components: comps, Arch: "amd64"},
+			{URI: ubuntuURI, Suite: "noble-updates", Components: comps, Arch: "amd64"},
+			{URI: ubuntuSecURI, Suite: "noble-security", Components: comps, Arch: "amd64"},
 		}, nil
 	case "focal":
+		comps := []string{"main", "universe"}
+		if mainOnly {
+			comps = []string{"main"}
+		}
 		return []Source{
-			{URI: "http://archive.ubuntu.com/ubuntu", Suite: "focal", Components: []string{"main", "universe"}, Arch: "amd64"},
-			{URI: "http://security.ubuntu.com/ubuntu", Suite: "focal-security", Components: []string{"main", "universe"}, Arch: "amd64"},
+			{URI: ubuntuURI, Suite: "focal", Components: comps, Arch: "amd64"},
+			{URI: ubuntuSecURI, Suite: "focal-security", Components: comps, Arch: "amd64"},
 		}, nil
 	default:
 		return nil, fmt.Errorf("unknown distro preset %q (supported: bookworm, bullseye, trixie, focal, jammy, noble)", distro)
@@ -140,17 +198,25 @@ type Client struct {
 	httpClient    *http.Client
 	keyring       openpgp.EntityList
 	allowUnsigned bool
+	listsCacheDir string
+	logf          func(format string, args ...any)
 }
 
 func NewClient(opts ClientOptions) (*Client, error) {
 	hc := opts.HTTPClient
 	if hc == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.DialContext = (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+		tr.TLSHandshakeTimeout = 30 * time.Second
+		tr.ResponseHeaderTimeout = 60 * time.Second
+		tr.IdleConnTimeout = 90 * time.Second
 		if opts.InsecureTLS {
 			tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec
 		}
 		hc = &http.Client{
-			Timeout:   60 * time.Second,
 			Transport: tr,
 		}
 	}
@@ -167,7 +233,15 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		httpClient:    hc,
 		keyring:       keyring,
 		allowUnsigned: opts.AllowUnsigned,
+		listsCacheDir: opts.ListsCacheDir,
+		logf:          opts.Logf,
 	}, nil
+}
+
+func (c *Client) log(format string, args ...any) {
+	if c.logf != nil {
+		c.logf(format, args...)
+	}
 }
 
 func loadKeyring(path string) (openpgp.EntityList, error) {
@@ -190,6 +264,7 @@ func (c *Client) FetchSourceIndexes(ctx context.Context, src Source) ([]IndexEnt
 		arch = "amd64"
 	}
 	distBase := fmt.Sprintf("%s/dists/%s", strings.TrimRight(src.URI, "/"), src.Suite)
+	c.log("[repo] fetching Release: %s (%s)", distBase, strings.Join(src.Components, ","))
 
 	releaseBytes, err := c.fetchVerifiedRelease(ctx, distBase, src.Trusted)
 	if err != nil {
@@ -214,6 +289,7 @@ func (c *Client) FetchSourceIndexes(ctx context.Context, src Source) ([]IndexEnt
 			if err != nil {
 				return nil, fmt.Errorf("parse %s: %w", relPrefix, err)
 			}
+			c.log("[repo] loaded %s %s (%d packages)", src.Suite, relPrefix, len(entries))
 			all = append(all, entries...)
 		}
 	}
@@ -265,6 +341,16 @@ func (c *Client) fetchPackagesFile(ctx context.Context, distBase, relPrefix stri
 		if len(checksums) > 0 && !listed {
 			continue
 		}
+
+		if c.listsCacheDir != "" && expectedSum != "" {
+			cachePath := filepath.Join(c.listsCacheDir, expectedSum+ext)
+			if cached, err := os.ReadFile(cachePath); err == nil && sha256Hex(cached) == expectedSum {
+				c.log("[repo] cached %s (%.1f KB)", relPath, float64(len(cached))/1024)
+				return decompressPackages(ext, cached)
+			}
+		}
+
+		c.log("[repo] downloading %s/%s...", distBase, relPath)
 		data, err := c.fetchBytes(ctx, distBase+"/"+relPath)
 		if err != nil {
 			if errors.Is(err, errNotFound) {
@@ -276,6 +362,12 @@ func (c *Client) fetchPackagesFile(ctx context.Context, distBase, relPrefix stri
 			got := sha256Hex(data)
 			if got != expectedSum {
 				return nil, fmt.Errorf("checksum mismatch for %s: got %s, want %s", relPath, got, expectedSum)
+			}
+			if c.listsCacheDir != "" {
+				if mkErr := os.MkdirAll(c.listsCacheDir, 0o755); mkErr == nil {
+					cachePath := filepath.Join(c.listsCacheDir, expectedSum+ext)
+					_ = os.WriteFile(cachePath, data, 0o644)
+				}
 			}
 		}
 		return decompressPackages(ext, data)
@@ -388,6 +480,9 @@ func (c *Client) DownloadEntries(ctx context.Context, entries []IndexEntry, cach
 	close(jobs)
 
 	var wg sync.WaitGroup
+	var completed atomic.Int64
+	total := int64(len(entries))
+
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
@@ -402,6 +497,8 @@ func (c *Client) DownloadEntries(ctx context.Context, entries []IndexEntry, cach
 				}
 				destPath := filepath.Join(cacheDir, destName)
 				if e.SHA256 != "" && fileSHA256Matches(destPath, e.SHA256) {
+					n := completed.Add(1)
+					c.log("[download] (%d/%d) %s (cached)", n, total, destName)
 					mu.Lock()
 					results[e.Meta.Package+"="+e.Meta.Version] = destPath
 					mu.Unlock()
@@ -413,6 +510,8 @@ func (c *Client) DownloadEntries(ctx context.Context, entries []IndexEntry, cach
 					errOnce.Do(func() { firstErr = err })
 					return
 				}
+				n := completed.Add(1)
+				c.log("[download] (%d/%d) %s (%.1f KB)", n, total, destName, float64(e.Size)/1024)
 				mu.Lock()
 				results[e.Meta.Package+"="+e.Meta.Version] = destPath
 				mu.Unlock()
@@ -427,21 +526,70 @@ func (c *Client) DownloadEntries(ctx context.Context, entries []IndexEntry, cach
 }
 
 func (c *Client) downloadVerifiedFile(ctx context.Context, rawURL, destPath, expectedSHA256 string) error {
-	data, err := c.fetchBytes(ctx, rawURL)
-	if err != nil {
-		return fmt.Errorf("download %s: %w", rawURL, err)
-	}
-	if expectedSHA256 != "" {
-		got := sha256Hex(data)
-		if got != expectedSHA256 {
-			return fmt.Errorf("SHA256 mismatch for %s: got %s, want %s", rawURL, got, expectedSHA256)
+	return c.doWithRetry(ctx, rawURL, func() error {
+		u, err := url.Parse(rawURL)
+		if err == nil && u.Scheme == "file" {
+			data, rErr := os.ReadFile(filepath.FromSlash(u.Path))
+			if rErr != nil {
+				if errors.Is(rErr, os.ErrNotExist) {
+					return errNotFound
+				}
+				return rErr
+			}
+			if expectedSHA256 != "" && sha256Hex(data) != expectedSHA256 {
+				return fmt.Errorf("SHA256 mismatch for %s", rawURL)
+			}
+			tmp := destPath + ".tmp"
+			if wErr := os.WriteFile(tmp, data, 0o644); wErr != nil {
+				return wErr
+			}
+			return os.Rename(tmp, destPath)
 		}
-	}
-	tmp := destPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", tmp, err)
-	}
-	return os.Rename(tmp, destPath)
+
+		req, err := newAPTRequest(ctx, rawURL)
+		if err != nil {
+			return err
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode == http.StatusNotFound {
+			return errNotFound
+		}
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+			return &permanentHTTPError{code: resp.StatusCode, url: rawURL}
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("HTTP %d for %s", resp.StatusCode, rawURL)
+		}
+
+		tmp := destPath + ".tmp"
+		out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return fmt.Errorf("create %s: %w", tmp, err)
+		}
+		h := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(out, h), resp.Body); err != nil {
+			_ = out.Close()
+			_ = os.Remove(tmp)
+			return fmt.Errorf("stream %s: %w", rawURL, err)
+		}
+		if err := out.Close(); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		if expectedSHA256 != "" {
+			got := hex.EncodeToString(h.Sum(nil))
+			if got != expectedSHA256 {
+				_ = os.Remove(tmp)
+				return fmt.Errorf("SHA256 mismatch for %s: got %s, want %s", rawURL, got, expectedSHA256)
+			}
+		}
+		return os.Rename(tmp, destPath)
+	})
 }
 
 func (c *Client) fetchBytes(ctx context.Context, rawURL string) ([]byte, error) {
@@ -458,23 +606,83 @@ func (c *Client) fetchBytes(ctx context.Context, rawURL string) ([]byte, error) 
 		return data, nil
 	}
 
+	var result []byte
+	err = c.doWithRetry(ctx, rawURL, func() error {
+		req, rErr := newAPTRequest(ctx, rawURL)
+		if rErr != nil {
+			return rErr
+		}
+		resp, dErr := c.httpClient.Do(req)
+		if dErr != nil {
+			return dErr
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode == http.StatusNotFound {
+			return errNotFound
+		}
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+			return &permanentHTTPError{code: resp.StatusCode, url: rawURL}
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("HTTP %d for %s", resp.StatusCode, rawURL)
+		}
+		data, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			return readErr
+		}
+		result = data
+		return nil
+	})
+	return result, err
+}
+
+type permanentHTTPError struct {
+	code int
+	url  string
+}
+
+func (e *permanentHTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d for %s", e.code, e.url)
+}
+
+func newAPTRequest(ctx context.Context, rawURL string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+	req.Header.Set("User-Agent", "Debian APT-HTTP/1.3 (apt-local)")
+	return req, nil
+}
 
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, errNotFound
+func (c *Client) doWithRetry(ctx context.Context, label string, fn func() error) error {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := fn()
+		if err == nil || errors.Is(err, errNotFound) {
+			return err
+		}
+		var perm *permanentHTTPError
+		if errors.As(err, &perm) {
+			return err
+		}
+		lastErr = err
+		if attempt < maxAttempts {
+			c.log("[repo] retry %d/%d for %s (%v)", attempt, maxAttempts-1, label, err)
+			timer := time.NewTimer(time.Duration(attempt) * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d for %s", resp.StatusCode, rawURL)
-	}
-	return io.ReadAll(resp.Body)
+	return lastErr
 }
 
 func sha256Hex(b []byte) string {
