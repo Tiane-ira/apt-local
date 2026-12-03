@@ -1,0 +1,18 @@
+module github.com/apt-local/apt-local
+
+go 1.25.0
+
+require (
+	github.com/ProtonMail/go-crypto v1.1.6
+	github.com/klauspost/compress v1.18.0
+	github.com/spf13/cobra v1.9.1
+	github.com/ulikunitz/xz v0.5.12
+)
+
+require (
+	github.com/cloudflare/circl v1.3.7 // indirect
+	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+	github.com/spf13/pflag v1.0.6 // indirect
+	golang.org/x/crypto v0.17.0 // indirect
+	golang.org/x/sys v0.16.0 // indirect
+)

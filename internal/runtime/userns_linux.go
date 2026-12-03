@@ -1,0 +1,544 @@
+//go:build linux
+
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/apt-local/apt-local/internal/config"
+)
+
+const internalSpecEnv = "_APT_LOCAL_INTERNAL_SPEC"
+
+// UserNSBackend executes commands inside an unprivileged Linux user+mount namespace.
+type UserNSBackend struct {
+	UseKernelOverlay bool
+	FuseOverlayBin   string
+}
+
+func (u *UserNSBackend) Name() string {
+	if u.UseKernelOverlay {
+		return "userns+overlayfs"
+	}
+	if u.FuseOverlayBin != "" {
+		return "userns+fuse-overlayfs"
+	}
+	return "userns+bind-merge"
+}
+
+func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
+	spec.UseKernelOvl = u.UseKernelOverlay
+	spec.FuseOverlayBin = u.FuseOverlayBin
+	if spec.Cwd == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			spec.Cwd = cwd
+		} else {
+			spec.Cwd = "/"
+		}
+	}
+
+	extraEnv := append([]string(nil), spec.EnvVars...)
+	if spec.GUIPassthrough {
+		extraEnv = append(GUIEnvVars(), extraEnv...)
+		spec.Args = AdjustGUIArgs(spec.Command, spec.Args, u.Name())
+	}
+
+	payload, err := json.Marshal(spec)
+	if err != nil {
+		return 1, fmt.Errorf("marshal exec spec: %w", err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		return 1, fmt.Errorf("resolve executable: %w", err)
+	}
+
+	cmd := exec.CommandContext(ctx, exe, "__internal-exec")
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Env = append(BuildChildEnv(spec.Layout, extraEnv), internalSpecEnv+"="+string(payload))
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+		UidMappings: []syscall.SysProcIDMap{
+			{ContainerID: 0, HostID: os.Getuid(), Size: 1},
+		},
+		GidMappings: []syscall.SysProcIDMap{
+			{ContainerID: 0, HostID: os.Getgid(), Size: 1},
+		},
+		GidMappingsEnableSetgroups: false,
+	}
+
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return exitErr.ExitCode(), nil
+		}
+		return 1, fmt.Errorf("userns exec %s: %w", spec.Command, err)
+	}
+	return 0, nil
+}
+
+// RunInternalExec runs inside the child UserNS+MountNS process, constructs the virtual rootfs,
+// pivots root, and execs the target binary.
+func RunInternalExec() error {
+	raw := os.Getenv(internalSpecEnv)
+	if raw == "" {
+		return fmt.Errorf("missing %s", internalSpecEnv)
+	}
+	_ = os.Unsetenv(internalSpecEnv)
+
+	var spec ExecSpec
+	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+		return fmt.Errorf("unmarshal exec spec: %w", err)
+	}
+
+	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("make / private: %w", err)
+	}
+
+	stage := filepath.Join(spec.Layout.WorkDir, "stage")
+	if err := os.MkdirAll(stage, 0o755); err != nil {
+		return fmt.Errorf("mkdir stage: %w", err)
+	}
+	if err := syscall.Mount("tmpfs", stage, "tmpfs", 0, "mode=0755"); err != nil {
+		return fmt.Errorf("mount tmpfs stage: %w", err)
+	}
+
+	if spec.Layout.Config.Mode == config.ModeIsolated {
+		if err := setupIsolatedRoot(stage, spec.Layout.RootFS); err != nil {
+			return err
+		}
+	} else {
+		if err := setupHostAwareRoot(stage, spec.Layout, spec.UseKernelOvl, spec.FuseOverlayBin); err != nil {
+			return err
+		}
+	}
+
+	if err := mountRuntimeDirs(stage, spec); err != nil {
+		return err
+	}
+
+	if err := switchRoot(stage); err != nil {
+		return err
+	}
+
+	// Ensure standard Debian PATH inside virtual root unless caller explicitly overrode PATH.
+	if !hasEnvKey(spec.EnvVars, "PATH") {
+		_ = os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+	}
+
+	if spec.Cwd != "" {
+		if err := os.Chdir(spec.Cwd); err != nil {
+			_ = os.Chdir("/")
+		}
+	}
+
+	target := spec.Command
+	if target == "" {
+		target = "/bin/bash"
+		if _, err := os.Stat(target); err != nil {
+			target = "/bin/sh"
+		}
+	}
+	resolved, err := exec.LookPath(target)
+	if err != nil {
+		return fmt.Errorf("command %q not found in virtual root: %w", target, err)
+	}
+
+	argv := append([]string{target}, spec.Args...)
+	return syscall.Exec(resolved, argv, os.Environ())
+}
+
+func setupIsolatedRoot(stage, rootfs string) error {
+	if err := syscall.Mount(rootfs, stage, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return fmt.Errorf("bind isolated rootfs: %w", err)
+	}
+	return nil
+}
+
+func setupHostAwareRoot(stage string, layout config.EnvLayout, useKernelOvl bool, fuseOverlayBin string) error {
+	topDirs := []string{"usr", "lib", "lib64", "lib32", "libx32", "bin", "sbin", "etc", "opt", "var"}
+	for _, name := range topDirs {
+		hostPath := "/" + name
+		userPath := filepath.Join(layout.RootFS, name)
+		stagePath := filepath.Join(stage, name)
+
+		hostInfo, hostErr := os.Lstat(hostPath)
+		_, userErr := os.Lstat(userPath)
+		if hostErr != nil && userErr != nil {
+			continue
+		}
+
+		// Preserve usrmerge symlinks like /bin -> usr/bin, /lib -> usr/lib.
+		if hostErr == nil && hostInfo.Mode()&os.ModeSymlink != 0 && userErr != nil {
+			linkTarget, err := os.Readlink(hostPath)
+			if err == nil {
+				_ = os.Symlink(linkTarget, stagePath)
+				continue
+			}
+		}
+
+		if err := os.MkdirAll(stagePath, 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", stagePath, err)
+		}
+
+		if hostErr != nil {
+			if err := syscall.Mount(userPath, stagePath, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+				return fmt.Errorf("bind user dir %s: %w", userPath, err)
+			}
+			continue
+		}
+
+		if useKernelOvl || fuseOverlayBin != "" {
+			if err := os.MkdirAll(userPath, 0o755); err != nil {
+				return fmt.Errorf("mkdir user upper %s: %w", userPath, err)
+			}
+			workDir := filepath.Join(layout.WorkDir, "ovl-"+name)
+			if err := os.MkdirAll(workDir, 0o755); err != nil {
+				return fmt.Errorf("mkdir ovl work %s: %w", workDir, err)
+			}
+			opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", hostPath, userPath, workDir)
+			if useKernelOvl {
+				if tryKernelOverlay(hostPath, userPath, stagePath, workDir) {
+					continue
+				}
+			}
+			if fuseOverlayBin != "" {
+				fCmd := exec.Command(fuseOverlayBin, "-o", opts, stagePath)
+				if err := fCmd.Run(); err == nil {
+					continue
+				}
+			}
+			if useKernelOvl {
+				if err := setupSubdirOverlay(hostPath, userPath, stagePath, layout.WorkDir, name); err == nil {
+					continue
+				}
+			}
+		}
+
+		// Fallback: bind host directory, or overlay merged subtrees where userPath has files.
+		if userErr != nil {
+			if err := bindReadOnly(hostPath, stagePath); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := bindMergeDir(hostPath, userPath, stagePath); err != nil {
+			return fmt.Errorf("bind-merge /%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func tryKernelOverlay(lowerDir, upperDir, stageDir, workDir string) bool {
+	if err := os.MkdirAll(upperDir, 0o755); err != nil {
+		return false
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return false
+	}
+	opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerDir, upperDir, workDir)
+	if err := syscall.Mount("overlay", stageDir, "overlay", 0, opts+",userxattr"); err == nil {
+		return true
+	}
+	return syscall.Mount("overlay", stageDir, "overlay", 0, opts) == nil
+}
+
+// setupSubdirOverlay handles host directories that contain submounts (e.g. /usr with /usr/lib/wsl/lib
+// or /var with /var/lib/docker) by mounting kernel overlayfs on each submount-free subdirectory.
+func setupSubdirOverlay(hostDir, userDir, stageDir, workRoot, relKey string) error {
+	hostEntries, err := os.ReadDir(hostDir)
+	if err != nil {
+		return bindReadOnly(hostDir, stageDir)
+	}
+
+	hasNonDir := false
+	for _, he := range hostEntries {
+		if !he.IsDir() {
+			hasNonDir = true
+			break
+		}
+	}
+
+	// /var/lib frequently has submounts (e.g. /var/lib/docker) and needs RW persistence
+	// so maintainer scripts creating /var/lib/<pkg> persist across invocations.
+	userBound := false
+	if relKey == "var/lib" || (!hasNonDir && strings.HasPrefix(relKey, "var/")) {
+		if err := os.MkdirAll(userDir, 0o755); err == nil {
+			if err := syscall.Mount(userDir, stageDir, "", syscall.MS_BIND, ""); err == nil {
+				userBound = true
+			}
+		}
+	}
+
+	userEntries, _ := os.ReadDir(userDir)
+	seen := make(map[string]bool)
+
+	for _, he := range hostEntries {
+		name := he.Name()
+		seen[name] = true
+		hChild := filepath.Join(hostDir, name)
+		uChild := filepath.Join(userDir, name)
+		sChild := filepath.Join(stageDir, name)
+		childKey := strings.ReplaceAll(relKey+"/"+name, "/", "_")
+
+		if !he.IsDir() {
+			if userBound {
+				continue
+			}
+			if _, uErr := os.Lstat(uChild); uErr == nil {
+				_ = bindOrSymlinkEntry(uChild, sChild, he.Type())
+			} else {
+				_ = bindOrSymlinkEntry(hChild, sChild, he.Type())
+			}
+			continue
+		}
+
+		// Skip unreadable root-only host submounts (e.g. /var/lib/docker).
+		if _, rErr := os.ReadDir(hChild); rErr != nil {
+			if _, uErr := os.Lstat(uChild); uErr == nil {
+				_ = os.MkdirAll(sChild, 0o755)
+				_ = syscall.Mount(uChild, sChild, "", syscall.MS_BIND|syscall.MS_REC, "")
+			}
+			continue
+		}
+
+		if err := os.MkdirAll(sChild, 0o755); err != nil {
+			return err
+		}
+		wChild := filepath.Join(workRoot, "ovl-"+childKey)
+		if tryKernelOverlay(hChild, uChild, sChild, wChild) {
+			continue
+		}
+		if err := setupSubdirOverlay(hChild, uChild, sChild, workRoot, relKey+"/"+name); err != nil {
+			_ = bindReadOnly(hChild, sChild)
+		}
+	}
+
+	for _, ue := range userEntries {
+		name := ue.Name()
+		if seen[name] {
+			continue
+		}
+		uChild := filepath.Join(userDir, name)
+		sChild := filepath.Join(stageDir, name)
+		if err := bindOrSymlinkEntry(uChild, sChild, ue.Type()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bindMergeDir creates a shallow merged view of hostDir (RO) and userDir (RW) inside stageDir
+// without requiring OverlayFS or FUSE.
+func bindMergeDir(hostDir, userDir, stageDir string) error {
+	userEntries, err := os.ReadDir(userDir)
+	if err != nil {
+		return bindReadOnly(hostDir, stageDir)
+	}
+	if len(userEntries) == 0 {
+		return bindReadOnly(hostDir, stageDir)
+	}
+
+	userSet := make(map[string]os.DirEntry, len(userEntries))
+	for _, e := range userEntries {
+		userSet[e.Name()] = e
+	}
+
+	if hostEntries, err := os.ReadDir(hostDir); err == nil {
+		for _, he := range hostEntries {
+			name := he.Name()
+			if _, overridden := userSet[name]; overridden {
+				continue
+			}
+			hChild := filepath.Join(hostDir, name)
+			sChild := filepath.Join(stageDir, name)
+			if err := bindOrSymlinkEntry(hChild, sChild, he.Type()); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, ue := range userEntries {
+		name := ue.Name()
+		uChild := filepath.Join(userDir, name)
+		hChild := filepath.Join(hostDir, name)
+		sChild := filepath.Join(stageDir, name)
+
+		hInfo, hErr := os.Lstat(hChild)
+		if ue.IsDir() && hErr == nil && hInfo.IsDir() {
+			if err := os.MkdirAll(sChild, 0o755); err != nil {
+				return err
+			}
+			if err := bindMergeDir(hChild, uChild, sChild); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := bindOrSymlinkEntry(uChild, sChild, ue.Type()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func bindOrSymlinkEntry(src, dst string, mode os.FileMode) error {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(src)
+		if err != nil {
+			return nil
+		}
+		return os.Symlink(target, dst)
+	}
+	if info.IsDir() || mode.IsDir() {
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			return err
+		}
+		return syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, "")
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	return syscall.Mount(src, dst, "", syscall.MS_BIND, "")
+}
+
+func bindReadOnly(src, dst string) error {
+	if err := syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return fmt.Errorf("bind %s -> %s: %w", src, dst, err)
+	}
+	// Best-effort read-only remount (may return EPERM on nested mounts inside userns).
+	_ = syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_REC, "")
+	return nil
+}
+
+func mountRuntimeDirs(stage string, spec ExecSpec) error {
+	procDir := filepath.Join(stage, "proc")
+	_ = os.MkdirAll(procDir, 0o755)
+	if err := syscall.Mount("proc", procDir, "proc", 0, ""); err != nil {
+		// Fallback to binding host /proc when mounting new procfs is disallowed.
+		if bErr := syscall.Mount("/proc", procDir, "", syscall.MS_BIND|syscall.MS_REC, ""); bErr != nil {
+			return fmt.Errorf("mount /proc (%v) and bind fallback (%v) failed", err, bErr)
+		}
+	}
+
+	if err := mountDevices(stage, spec.GUIPassthrough); err != nil {
+		return err
+	}
+
+	// Redirect /run and /var/log to user state dirs.
+	bindDirIfPresent(spec.Layout.RunDir, filepath.Join(stage, "run"))
+	bindDirIfPresent(spec.Layout.LogsDir, filepath.Join(stage, "var", "log"))
+	bindDirIfPresent("/tmp", filepath.Join(stage, "tmp"))
+
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		bindDirIfPresent(home, filepath.Join(stage, strings.TrimPrefix(home, "/")))
+	}
+
+	if spec.Layout.Config.Mode == config.ModeIsolated {
+		bindFileIfPresent("/etc/resolv.conf", filepath.Join(stage, "etc", "resolv.conf"))
+		bindFileIfPresent("/etc/hosts", filepath.Join(stage, "etc", "hosts"))
+	}
+
+	if spec.GUIPassthrough {
+		if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+			bindDirIfPresent(xdg, filepath.Join(stage, strings.TrimPrefix(xdg, "/")))
+		}
+		if xauth := os.Getenv("XAUTHORITY"); xauth != "" {
+			bindFileIfPresent(xauth, filepath.Join(stage, strings.TrimPrefix(xauth, "/")))
+		}
+		if dbusSock := DBusUnixSocketPath(os.Getenv("DBUS_SESSION_BUS_ADDRESS")); dbusSock != "" {
+			bindFileIfPresent(dbusSock, filepath.Join(stage, strings.TrimPrefix(dbusSock, "/")))
+		}
+		if spec.Layout.Config.Mode == config.ModeIsolated {
+			if _, err := os.Stat(filepath.Join(stage, "etc", "machine-id")); os.IsNotExist(err) {
+				bindFileIfPresent("/etc/machine-id", filepath.Join(stage, "etc", "machine-id"))
+			}
+		}
+	}
+
+	return nil
+}
+
+func mountDevices(stage string, gui bool) error {
+	devDir := filepath.Join(stage, "dev")
+	if err := os.MkdirAll(devDir, 0o755); err != nil {
+		return err
+	}
+	if err := syscall.Mount("tmpfs", devDir, "tmpfs", syscall.MS_NOSUID|syscall.MS_STRICTATIME, "mode=0755"); err != nil {
+		return fmt.Errorf("mount tmpfs /dev: %w", err)
+	}
+
+	nodes := []string{"null", "zero", "full", "random", "urandom", "tty"}
+	for _, n := range nodes {
+		bindFileIfPresent(filepath.Join("/dev", n), filepath.Join(devDir, n))
+	}
+	bindDirIfPresent("/dev/shm", filepath.Join(devDir, "shm"))
+	bindDirIfPresent("/dev/pts", filepath.Join(devDir, "pts"))
+
+	if gui {
+		bindDirIfPresent("/dev/dri", filepath.Join(devDir, "dri"))
+		bindDirIfPresent("/dev/snd", filepath.Join(devDir, "snd"))
+	}
+	return nil
+}
+
+func bindDirIfPresent(src, dst string) {
+	info, err := os.Stat(src)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return
+	}
+	_ = syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, "")
+}
+
+func bindFileIfPresent(src, dst string) {
+	info, err := os.Stat(src)
+	if err != nil || info.IsDir() {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	_ = f.Close()
+	_ = syscall.Mount(src, dst, "", syscall.MS_BIND, "")
+}
+
+func switchRoot(stage string) error {
+	oldRoot := filepath.Join(stage, ".pivot_old")
+	if err := os.MkdirAll(oldRoot, 0o755); err == nil {
+		if err := syscall.PivotRoot(stage, oldRoot); err == nil {
+			if err := os.Chdir("/"); err != nil {
+				return err
+			}
+			_ = syscall.Unmount("/.pivot_old", syscall.MNT_DETACH)
+			_ = os.Remove("/.pivot_old")
+			return nil
+		}
+		_ = os.Remove(oldRoot)
+	}
+
+	if err := syscall.Chroot(stage); err != nil && !errors.Is(err, syscall.EPERM) {
+		return fmt.Errorf("chroot %s: %w", stage, err)
+	}
+	return os.Chdir("/")
+}

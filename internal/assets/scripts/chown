@@ -1,0 +1,11 @@
+#!/bin/sh
+# Rootless chown wrapper for single-UID userns/PRoot maintainer scripts.
+# Attempts real chown first; ignores EINVAL/EPERM when switching to unmapped UIDs/GIDs.
+REAL_CHOWN="/bin/chown"
+if [ ! -x "$REAL_CHOWN" ]; then
+  REAL_CHOWN="/usr/bin/chown"
+fi
+if [ -x "$REAL_CHOWN" ]; then
+  "$REAL_CHOWN" "$@" 2>/dev/null && exit 0
+fi
+exit 0

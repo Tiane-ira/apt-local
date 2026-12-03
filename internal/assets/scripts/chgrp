@@ -1,0 +1,10 @@
+#!/bin/sh
+# Rootless chgrp wrapper for single-UID userns/PRoot maintainer scripts.
+REAL_CHGRP="/bin/chgrp"
+if [ ! -x "$REAL_CHGRP" ]; then
+  REAL_CHGRP="/usr/bin/chgrp"
+fi
+if [ -x "$REAL_CHGRP" ]; then
+  "$REAL_CHGRP" "$@" 2>/dev/null && exit 0
+fi
+exit 0

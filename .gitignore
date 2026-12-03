@@ -1,0 +1,7 @@
+/apt-local
+/apt-local.exe
+internal/assets/amd64/*.zst
+*.deb
+*.snap
+*.bundle.tar.zst
+dist/

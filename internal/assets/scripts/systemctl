@@ -1,0 +1,20 @@
+#!/bin/sh
+# Rootless systemctl shim for dpkg maintainer scripts.
+# Logs service unit actions instead of failing when PID 1 systemd is absent.
+LOG_FILE="${APT_LOCAL_LOG_DIR:-/var/log}/apt-local-systemctl.log"
+echo "[systemctl-shim] $*" >> "$LOG_FILE" 2>/dev/null || true
+
+case "${1:-}" in
+  is-enabled)
+    exit 0
+    ;;
+  is-active)
+    exit 3
+    ;;
+  show)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac

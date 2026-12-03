@@ -1,0 +1,3 @@
+#!/bin/sh
+# Rootless systemd-tmpfiles / update-initramfs shim.
+exit 0

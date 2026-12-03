@@ -1,0 +1,3 @@
+#!/bin/sh
+# Rootless adduser/addgroup/useradd/groupadd shim for dpkg postinst scripts.
+exit 0
