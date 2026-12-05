@@ -134,6 +134,27 @@ func (l RuntimePackageList) HasPackageEntries() bool {
 	return len(l.Entries) > 0
 }
 
+// MissingEntries returns package choices where none of the alternatives exist in availablePkgs.
+func (l RuntimePackageList) MissingEntries(availablePkgs map[string]bool) []PackageChoice {
+	var missing []PackageChoice
+	for _, choice := range l.Entries {
+		if len(choice) == 0 {
+			continue
+		}
+		found := false
+		for _, alt := range choice {
+			if availablePkgs[alt] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			missing = append(missing, choice)
+		}
+	}
+	return missing
+}
+
 // SelectPackages resolves package names and preference groups against availablePkgs.
 // When requireAll is false (default config), unavailable packages are skipped (except libc6).
 // When requireAll is true (delta config), single packages and fallback choices are always returned

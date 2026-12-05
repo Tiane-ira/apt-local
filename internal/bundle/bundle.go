@@ -67,6 +67,7 @@ type PackOptions struct {
 	IncludeUniverse   bool
 	Roots             []string
 	Sources           []repo.Source
+	CompatSources     []repo.Source // Optional compat repository override for missing default packages (e.g. jammy for noble).
 	ClientOpts        repo.ClientOptions
 	DefaultConfigPath string   // Optional override path for config/runtime-default.list (--base-config)
 	DeltaConfigPath   string   // Optional override path for config/runtime-delta.list (--delta-config)
@@ -283,29 +284,18 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 		}
 	}
 
+	usedPresetSources := false
+	hasExtraRoots := len(opts.Roots) > 0 || deltaCfg.HasPackageEntries()
 	if len(opts.Sources) == 0 {
 		if opts.Distro == "" {
 			return Manifest{}, fmt.Errorf("either sources or distro preset must be specified")
 		}
-		hasExtraRoots := len(opts.Roots) > 0 || deltaCfg.HasPackageEntries()
-		srcs, err := repo.PresetSourcesWithOptions(opts.Distro, opts.Mirror, false)
+		srcs, err := presetSourcesForPack(opts.Distro, opts.Mirror, opts.IncludeUniverse || hasExtraRoots)
 		if err != nil {
 			return Manifest{}, err
 		}
-		if !opts.IncludeUniverse && !hasExtraRoots {
-			for i := range srcs {
-				var filtered []string
-				for _, comp := range srcs[i].Components {
-					if comp != "restricted" && comp != "multiverse" {
-						filtered = append(filtered, comp)
-					}
-				}
-				if len(filtered) > 0 {
-					srcs[i].Components = filtered
-				}
-			}
-		}
 		opts.Sources = srcs
+		usedPresetSources = true
 	}
 
 	clientOpts := opts.ClientOpts
@@ -326,18 +316,7 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 		allEntries = append(allEntries, entries...)
 	}
 
-	entryByKey := make(map[string]repo.IndexEntry, len(allEntries))
-	availablePkgs := make(map[string]bool, len(allEntries))
-	pool := make([]solver.Candidate, 0, len(allEntries))
-
-	for _, e := range allEntries {
-		key := e.Meta.Package + "=" + e.Meta.Version
-		entryByKey[key] = e
-		availablePkgs[e.Meta.Package] = true
-		pool = append(pool, solver.Candidate{
-			Meta: e.Meta,
-		})
-	}
+	entryByKey, availablePkgs, pool := indexPoolEntries(allEntries)
 
 	var roots []string
 	switch opts.Kind {
@@ -363,13 +342,17 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 			if !basePlan.OK() {
 				return Manifest{}, fmt.Errorf("cannot resolve default runtime baseline:\n  %s", strings.Join(formatPlanErrors(basePlan), "\n  "))
 			}
-			hostPkgs = make(map[string]db.InstalledPackage, len(basePlan.InstallOrder))
-			for _, cand := range basePlan.InstallOrder {
-				hostPkgs[cand.Meta.Package] = db.InstalledPackage{
-					Meta:   cand.Meta,
-					Source: "host",
-				}
+			compatOrder, _, err := resolveCompatFallback(
+				ctx, client, opts, hasExtraRoots, usedPresetSources,
+				defCfg.MissingEntries(availablePkgs), basePlan.InstallOrder, nil,
+			)
+			if err != nil {
+				return Manifest{}, err
 			}
+			if len(compatOrder) > 0 {
+				basePlan.InstallOrder = append(basePlan.InstallOrder, compatOrder...)
+			}
+			hostPkgs = installedMapFromCandidates(basePlan.InstallOrder)
 			if libcPkg, ok := hostPkgs["libc6"]; ok {
 				hostGlibc = glibcTagFromPackageVersion(libcPkg.Meta.Version)
 			}
@@ -407,6 +390,21 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 		}
 		return Manifest{}, fmt.Errorf("cannot resolve runtime dependencies:\n  %s", strings.Join(msgs, "\n  "))
 	}
+
+	if opts.Kind == KindRuntime {
+		compatOrder, compatRoots, err := resolveCompatFallback(
+			ctx, client, opts, hasExtraRoots, usedPresetSources,
+			defCfg.MissingEntries(availablePkgs), plan.InstallOrder, entryByKey,
+		)
+		if err != nil {
+			return Manifest{}, err
+		}
+		if len(compatOrder) > 0 {
+			plan.InstallOrder = append(plan.InstallOrder, compatOrder...)
+			roots = mergeUniqueStrings(roots, compatRoots)
+		}
+	}
+
 	if len(plan.InstallOrder) == 0 {
 		if opts.Kind == KindRuntimeDelta {
 			return Manifest{}, fmt.Errorf("all requested packages (%s) are already satisfied by the base runtime; nothing to pack",
@@ -506,6 +504,134 @@ func formatPlanErrors(plan solver.Plan) []string {
 		msgs = append(msgs, "conflict: "+c.Reason)
 	}
 	return msgs
+}
+
+func presetSourcesForPack(distro, mirror string, includeRestrictedMultiverse bool) ([]repo.Source, error) {
+	srcs, err := repo.PresetSourcesWithOptions(distro, mirror, false)
+	if err != nil {
+		return nil, err
+	}
+	if !includeRestrictedMultiverse {
+		for i := range srcs {
+			var filtered []string
+			for _, comp := range srcs[i].Components {
+				if comp != "restricted" && comp != "multiverse" {
+					filtered = append(filtered, comp)
+				}
+			}
+			if len(filtered) > 0 {
+				srcs[i].Components = filtered
+			}
+		}
+	}
+	return srcs, nil
+}
+
+func indexPoolEntries(entries []repo.IndexEntry) (map[string]repo.IndexEntry, map[string]bool, []solver.Candidate) {
+	entryByKey := make(map[string]repo.IndexEntry, len(entries))
+	availablePkgs := make(map[string]bool, len(entries))
+	pool := make([]solver.Candidate, 0, len(entries))
+	for _, e := range entries {
+		key := e.Meta.Package + "=" + e.Meta.Version
+		entryByKey[key] = e
+		availablePkgs[e.Meta.Package] = true
+		pool = append(pool, solver.Candidate{Meta: e.Meta})
+	}
+	return entryByKey, availablePkgs, pool
+}
+
+func installedMapFromCandidates(cands []solver.Candidate) map[string]db.InstalledPackage {
+	pkgs := make(map[string]db.InstalledPackage, len(cands))
+	for _, cand := range cands {
+		pkgs[cand.Meta.Package] = db.InstalledPackage{
+			Meta:   cand.Meta,
+			Source: "host",
+		}
+	}
+	return pkgs
+}
+
+// resolveCompatFallback supplements default packages missing from noble (such as libwebkit2gtk-4.0-37)
+// from Ubuntu jammy compat sources using the resolved noble packages as the baseline.
+func resolveCompatFallback(
+	ctx context.Context,
+	client *repo.Client,
+	opts PackOptions,
+	hasExtraRoots bool,
+	usedPresetSources bool,
+	missingChoices []PackageChoice,
+	baseOrder []solver.Candidate,
+	dstEntryByKey map[string]repo.IndexEntry,
+) ([]solver.Candidate, []string, error) {
+	if len(missingChoices) == 0 {
+		return nil, nil, nil
+	}
+
+	var compatSources []repo.Source
+	if len(opts.CompatSources) > 0 {
+		compatSources = opts.CompatSources
+	} else if usedPresetSources && strings.EqualFold(opts.Distro, "noble") {
+		srcs, err := presetSourcesForPack("jammy", opts.Mirror, opts.IncludeUniverse || hasExtraRoots)
+		if err != nil {
+			return nil, nil, err
+		}
+		compatSources = srcs
+	}
+	if len(compatSources) == 0 {
+		return nil, nil, nil
+	}
+
+	var compatEntries []repo.IndexEntry
+	for _, src := range compatSources {
+		entries, err := client.FetchSourceIndexes(ctx, src)
+		if err != nil {
+			return nil, nil, err
+		}
+		compatEntries = append(compatEntries, entries...)
+	}
+
+	compatEntryByKey, compatAvail, compatPool := indexPoolEntries(compatEntries)
+	compatRoots := RuntimePackageList{Entries: missingChoices}.SelectPackages(compatAvail, false)
+	if len(compatRoots) == 0 {
+		return nil, nil, nil
+	}
+
+	logPack(opts, "[runtime-compat] resolving %d missing default package(s) from compat sources: %s",
+		len(compatRoots), strings.Join(compatRoots, ", "))
+
+	compatHostPkgs := installedMapFromCandidates(baseOrder)
+	var compatHostGlibc string
+	if libcPkg, ok := compatHostPkgs["libc6"]; ok {
+		compatHostGlibc = glibcTagFromPackageVersion(libcPkg.Meta.Version)
+	}
+
+	compatPlan := solver.Resolve(compatRoots, solver.Options{
+		TargetArch:         "amd64",
+		HostGlibc:          compatHostGlibc,
+		HostPkgs:           compatHostPkgs,
+		Pool:               compatPool,
+		LockedPkgs:         DefaultLockedRuntimeCorePackages(),
+		CheckHostConflicts: true,
+	})
+	if !compatPlan.OK() {
+		return nil, nil, fmt.Errorf("cannot resolve compat runtime dependencies (%s):\n  %s",
+			strings.Join(compatRoots, ", "), strings.Join(formatPlanErrors(compatPlan), "\n  "))
+	}
+
+	var extra []solver.Candidate
+	for _, cand := range compatPlan.InstallOrder {
+		if _, exists := compatHostPkgs[cand.Meta.Package]; exists {
+			continue
+		}
+		if dstEntryByKey != nil {
+			key := cand.Meta.Package + "=" + cand.Meta.Version
+			if e, ok := compatEntryByKey[key]; ok {
+				dstEntryByKey[key] = e
+			}
+		}
+		extra = append(extra, cand)
+	}
+	return extra, compatRoots, nil
 }
 
 func mergeUniqueStrings(lists ...[]string) []string {

@@ -138,6 +138,7 @@ libpulse0
 libwebp7
 
 # WebView / WebKitGTK / GTK4 / libsoup (Tauri, Wails, GTK WebView apps)
+# Note: noble removed libwebkit2gtk-4.0-37; runtime pack auto-supplements it from jammy compat sources.
 libwebkit2gtk-4.1-0
 libwebkit2gtk-4.0-37
 libwebkitgtk-6.0-4

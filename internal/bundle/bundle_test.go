@@ -566,3 +566,144 @@ func TestParseAndPackRuntimeDefaultPlusDeltaConfigs(t *testing.T) {
 		t.Fatalf("expected filtered delta manifest.Roots=[python3] (bash omitted), got %v", deltaManifest.Roots)
 	}
 }
+
+func TestPackCompatFallbackForMissingDefaultPackage(t *testing.T) {
+	libcDeb := buildTestDebWithControl(t, "Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\n")
+	gtkT64Deb := buildTestDebWithControl(t, "Package: libgtk-3-0t64\nVersion: 3.24.41-4\nArchitecture: amd64\nProvides: libgtk-3-0 (= 3.24.41-4)\nDepends: libc6 (>= 2.38)\n")
+	icuDeb := buildTestDebWithControl(t, "Package: libicu70\nVersion: 70.1-2\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\n")
+	webkit40Deb := buildTestDebWithControl(t, "Package: libwebkit2gtk-4.0-37\nVersion: 2.50.4-0ubuntu0.22.04.1\nArchitecture: amd64\nDepends: libc6 (>= 2.34), libgtk-3-0 (>= 3.22), libicu70 (>= 70.1)\n")
+	appDeb := buildTestDebWithControl(t, "Package: tinyrdm\nVersion: 1.2.7\nArchitecture: amd64\nDepends: libwebkit2gtk-4.0-37\n")
+
+	sumHex := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	makeIdx := func(entries []struct {
+		stanza string
+		data   []byte
+	}) []byte {
+		var txt strings.Builder
+		for _, e := range entries {
+			txt.WriteString(e.stanza)
+			txt.WriteString(fmt.Sprintf("Size: %d\nSHA256: %s\n\n", len(e.data), sumHex(e.data)))
+		}
+		var gzBuf bytes.Buffer
+		gw := gzip.NewWriter(&gzBuf)
+		_, _ = gw.Write([]byte(txt.String()))
+		_ = gw.Close()
+		return gzBuf.Bytes()
+	}
+
+	nobleIdx := makeIdx([]struct {
+		stanza string
+		data   []byte
+	}{
+		{"Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\nFilename: pool/libc6.deb\n", libcDeb},
+		{"Package: libgtk-3-0t64\nVersion: 3.24.41-4\nArchitecture: amd64\nProvides: libgtk-3-0 (= 3.24.41-4)\nDepends: libc6 (>= 2.38)\nFilename: pool/gtk.deb\n", gtkT64Deb},
+	})
+	nobleRel := fmt.Sprintf("Suite: noble\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n", sumHex(nobleIdx), len(nobleIdx))
+
+	jammyIdx := makeIdx([]struct {
+		stanza string
+		data   []byte
+	}{
+		{"Package: libicu70\nVersion: 70.1-2\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\nFilename: pool/icu70.deb\n", icuDeb},
+		{"Package: libwebkit2gtk-4.0-37\nVersion: 2.50.4-0ubuntu0.22.04.1\nArchitecture: amd64\nDepends: libc6 (>= 2.34), libgtk-3-0 (>= 3.22), libicu70 (>= 70.1)\nFilename: pool/webkit40.deb\n", webkit40Deb},
+		{"Package: tinyrdm\nVersion: 1.2.7\nArchitecture: amd64\nDepends: libwebkit2gtk-4.0-37\nFilename: pool/tinyrdm.deb\n", appDeb},
+	})
+	jammyRel := fmt.Sprintf("Suite: jammy\nSHA256:\n %s %d universe/binary-amd64/Packages.gz\n", sumHex(jammyIdx), len(jammyIdx))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dists/noble/Release":
+			_, _ = w.Write([]byte(nobleRel))
+		case "/dists/noble/main/binary-amd64/Packages.gz":
+			_, _ = w.Write(nobleIdx)
+		case "/dists/jammy/Release":
+			_, _ = w.Write([]byte(jammyRel))
+		case "/dists/jammy/universe/binary-amd64/Packages.gz":
+			_, _ = w.Write(jammyIdx)
+		case "/pool/libc6.deb":
+			_, _ = w.Write(libcDeb)
+		case "/pool/gtk.deb":
+			_, _ = w.Write(gtkT64Deb)
+		case "/pool/icu70.deb":
+			_, _ = w.Write(icuDeb)
+		case "/pool/webkit40.deb":
+			_, _ = w.Write(webkit40Deb)
+		case "/pool/tinyrdm.deb":
+			_, _ = w.Write(appDeb)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	defCfgPath := filepath.Join(tmp, "runtime-default.list")
+	deltaCfgPath := filepath.Join(tmp, "runtime-delta.list")
+	if err := os.WriteFile(defCfgPath, []byte("libc6\nlibgtk-3-0t64|libgtk-3-0\nlibwebkit2gtk-4.0-37\n"), 0o644); err != nil {
+		t.Fatalf("write defCfg: %v", err)
+	}
+	if err := os.WriteFile(deltaCfgPath, []byte("# empty\n"), 0o644); err != nil {
+		t.Fatalf("write deltaCfg: %v", err)
+	}
+
+	fullOut := filepath.Join(tmp, "noble.runtime.tar.zst")
+	manifest, err := Pack(context.Background(), PackOptions{
+		Kind:              KindRuntime,
+		Distro:            "noble",
+		DefaultConfigPath: defCfgPath,
+		DeltaConfigPath:   deltaCfgPath,
+		Sources:           []repo.Source{{URI: srv.URL, Suite: "noble", Components: []string{"main"}, Arch: "amd64", Trusted: true}},
+		CompatSources:     []repo.Source{{URI: srv.URL, Suite: "jammy", Components: []string{"universe"}, Arch: "amd64", Trusted: true}},
+		ClientOpts:        repo.ClientOptions{AllowUnsigned: true},
+		CacheDir:          filepath.Join(tmp, "cache"),
+		OutputPath:        fullOut,
+	})
+	if err != nil {
+		t.Fatalf("Pack with compat fallback: %v", err)
+	}
+	got := make(map[string]bool)
+	for _, p := range manifest.Packages {
+		got[p.Package] = true
+	}
+	for _, want := range []string{"libc6", "libgtk-3-0t64", "libicu70", "libwebkit2gtk-4.0-37"} {
+		if !got[want] {
+			t.Fatalf("expected package %s in packed runtime, got %+v", want, manifest.Packages)
+		}
+	}
+	if got["tinyrdm"] {
+		t.Fatalf("unexpected unrelated package tinyrdm in packed runtime")
+	}
+
+	// Verify delta pack without --against treats compat-resolved libwebkit2gtk-4.0-37 as already in baseline.
+	nobleIdx = makeIdx([]struct {
+		stanza string
+		data   []byte
+	}{
+		{"Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\nFilename: pool/libc6.deb\n", libcDeb},
+		{"Package: libgtk-3-0t64\nVersion: 3.24.41-4\nArchitecture: amd64\nProvides: libgtk-3-0 (= 3.24.41-4)\nDepends: libc6 (>= 2.38)\nFilename: pool/gtk.deb\n", gtkT64Deb},
+		{"Package: tinyrdm\nVersion: 1.2.7\nArchitecture: amd64\nDepends: libwebkit2gtk-4.0-37\nFilename: pool/tinyrdm.deb\n", appDeb},
+	})
+	nobleRel = fmt.Sprintf("Suite: noble\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n", sumHex(nobleIdx), len(nobleIdx))
+	deltaOut := filepath.Join(tmp, "delta.runtime-delta.tar.zst")
+	deltaManifest, err := Pack(context.Background(), PackOptions{
+		Kind:              KindRuntimeDelta,
+		Distro:            "noble",
+		DefaultConfigPath: defCfgPath,
+		DeltaConfigPath:   deltaCfgPath,
+		Roots:             []string{"tinyrdm"},
+		Sources:           []repo.Source{{URI: srv.URL, Suite: "noble", Components: []string{"main"}, Arch: "amd64", Trusted: true}},
+		CompatSources:     []repo.Source{{URI: srv.URL, Suite: "jammy", Components: []string{"universe"}, Arch: "amd64", Trusted: true}},
+		ClientOpts:        repo.ClientOptions{AllowUnsigned: true},
+		CacheDir:          filepath.Join(tmp, "cache-delta"),
+		OutputPath:        deltaOut,
+	})
+	if err != nil {
+		t.Fatalf("Pack delta with compat baseline: %v", err)
+	}
+	if len(deltaManifest.Packages) != 1 || deltaManifest.Packages[0].Package != "tinyrdm" {
+		t.Fatalf("expected only [tinyrdm] since libwebkit2gtk-4.0-37 is in compat baseline, got %+v", deltaManifest.Packages)
+	}
+}
