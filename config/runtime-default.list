@@ -145,6 +145,14 @@ libwebkitgtk-6.0-4
 libgtk-4-1
 libsoup-3.0-0
 libsoup-2.4-1
+libayatana-appindicator3-1|libappindicator3-1
+# Input Methods (GTK3 / GTK4 / Qt5 / Qt6)
+fcitx5-frontend-gtk3|fcitx-frontend-gtk3
+ibus-gtk3
+fcitx5-frontend-gtk4
+ibus-gtk4
+fcitx5-frontend-qt5|fcitx-frontend-qt5
+fcitx5-frontend-qt6
 
 # Qt5 / Qt6 / Qt WebEngine / QML / Wayland
 libqt5svg5

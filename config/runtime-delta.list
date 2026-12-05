@@ -10,9 +10,8 @@
 #   - 可选 [expose_shims] 分段：声明在导入时使用 --expose-manifest-shims 推荐暴露到宿主机 PATH 的命令名
 #
 # 示例：
-# python3
-# ffmpeg
-#
+
+
 # [expose_shims]
 # python3
 # ffmpeg

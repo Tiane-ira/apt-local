@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,6 +31,21 @@ func DBusUnixSocketPath(addr string) string {
 			if strings.HasPrefix(f, "path=") {
 				return strings.TrimPrefix(f, "path=")
 			}
+		}
+	}
+	return ""
+}
+
+// EffectiveDBusSessionAddress returns DBUS_SESSION_BUS_ADDRESS, or falls back to
+// unix:path=$XDG_RUNTIME_DIR/bus when that socket exists on the host.
+func EffectiveDBusSessionAddress() string {
+	if addr := os.Getenv("DBUS_SESSION_BUS_ADDRESS"); addr != "" {
+		return addr
+	}
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+		busPath := filepath.Join(xdg, "bus")
+		if info, err := os.Stat(busPath); err == nil && !info.IsDir() {
+			return "unix:path=" + busPath
 		}
 	}
 	return ""
@@ -67,6 +83,11 @@ func GUIEnvVars() []string {
 	for _, k := range keys {
 		if v := os.Getenv(k); v != "" {
 			out = append(out, k+"="+v)
+		}
+	}
+	if os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
+		if eff := EffectiveDBusSessionAddress(); eff != "" {
+			out = append(out, "DBUS_SESSION_BUS_ADDRESS="+eff)
 		}
 	}
 	return out
@@ -414,8 +435,8 @@ func xmlEscapeText(s string) string {
 	return r.Replace(s)
 }
 
-func appendIMEnv(layout config.EnvLayout, extraEnv []string) []string {
-	getEnv := func(key string) string {
+func envLookupWithOverrides(extraEnv []string) func(string) string {
+	return func(key string) string {
 		prefix := key + "="
 		for i := len(extraEnv) - 1; i >= 0; i-- {
 			if strings.HasPrefix(extraEnv[i], prefix) {
@@ -424,12 +445,153 @@ func appendIMEnv(layout config.EnvLayout, extraEnv []string) []string {
 		}
 		return os.Getenv(key)
 	}
+}
+
+func appendIMEnv(layout config.EnvLayout, extraEnv []string) []string {
+	getEnv := envLookupWithOverrides(extraEnv)
 	gtkModules := readAvailableGTK3IMModules(layout)
 	qtHasFcitx := hasQtIMPlugin(layout, "fcitx")
 	qtHasIBus := hasQtIMPlugin(layout, "ibus")
 	runningIM := detectRunningUserIMProcess()
 	resolved := resolveIMEnv(layout, getEnv, runningIM, gtkModules, qtHasFcitx, qtHasIBus)
 	return append(extraEnv, resolved...)
+}
+
+func appendLocaleEnv(layout config.EnvLayout, extraEnv []string) []string {
+	resolved := resolveGuestLocaleEnv(layout, envLookupWithOverrides(extraEnv))
+	return append(extraEnv, resolved...)
+}
+
+func resolveGuestLocaleEnv(layout config.EnvLayout, getEnv func(string) string) []string {
+	if layout.Config.Mode != config.ModeIsolated || layout.RootFS == "" {
+		return nil
+	}
+	if !guestLocaleExists(layout.RootFS, "C.UTF-8") {
+		return nil
+	}
+
+	keys := []string{
+		"LC_ALL",
+		"LC_CTYPE",
+		"LANG",
+		"LC_COLLATE",
+		"LC_MESSAGES",
+		"LC_MONETARY",
+		"LC_NUMERIC",
+		"LC_TIME",
+		"LC_ADDRESS",
+		"LC_IDENTIFICATION",
+		"LC_MEASUREMENT",
+		"LC_NAME",
+		"LC_PAPER",
+		"LC_TELEPHONE",
+	}
+	var out []string
+	for _, k := range keys {
+		val := strings.TrimSpace(getEnv(k))
+		if val == "" || isBuiltinLocale(val) {
+			continue
+		}
+		if !guestLocaleExists(layout.RootFS, val) {
+			out = append(out, k+"=C.UTF-8")
+		}
+	}
+	return out
+}
+
+func isBuiltinLocale(loc string) bool {
+	return loc == "C" || loc == "POSIX"
+}
+
+func guestLocaleExists(rootfs, loc string) bool {
+	if isBuiltinLocale(loc) {
+		return true
+	}
+	localeDir := filepath.Join(rootfs, "usr", "lib", "locale")
+	candidates := normalizeLocaleCandidates(loc)
+	for _, cand := range candidates {
+		if info, err := os.Stat(filepath.Join(localeDir, cand)); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	archivePath := filepath.Join(localeDir, "locale-archive")
+	return localeArchiveContainsAny(archivePath, candidates)
+}
+
+func normalizeLocaleCandidates(loc string) []string {
+	var out []string
+	add := func(s string) {
+		if s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	add(loc)
+
+	base, modifier, hasMod := strings.Cut(loc, "@")
+	langPart, codeset, hasCodeset := strings.Cut(base, ".")
+	if hasCodeset {
+		normCodeset := strings.ToLower(codeset)
+		normCodeset = strings.ReplaceAll(normCodeset, "-", "")
+		normCodeset = strings.ReplaceAll(normCodeset, "_", "")
+		if normCodeset != "" {
+			norm := langPart + "." + normCodeset
+			if hasMod {
+				norm += "@" + modifier
+			}
+			add(norm)
+		}
+	}
+	return out
+}
+
+func localeArchiveContainsAny(archivePath string, candidates []string) bool {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	needles := make([][]byte, 0, len(candidates))
+	maxLen := 0
+	for _, c := range candidates {
+		b := []byte(c + "\x00")
+		needles = append(needles, b)
+		if len(b) > maxLen {
+			maxLen = len(b)
+		}
+	}
+	if len(needles) == 0 {
+		return false
+	}
+
+	const chunkSize = 64 * 1024
+	buf := make([]byte, chunkSize+maxLen)
+	carry := 0
+	for {
+		n, rErr := f.Read(buf[carry : carry+chunkSize])
+		if n > 0 {
+			window := buf[:carry+n]
+			for _, needle := range needles {
+				if bytes.Contains(window, needle) {
+					return true
+				}
+			}
+			if len(window) >= maxLen-1 {
+				keep := maxLen - 1
+				copy(buf[:keep], window[len(window)-keep:])
+				carry = keep
+			} else {
+				carry = len(window)
+			}
+		}
+		if rErr != nil {
+			if rErr == io.EOF {
+				break
+			}
+			return false
+		}
+	}
+	return false
 }
 
 func resolveIMEnv(layout config.EnvLayout, getEnv func(string) string, runningIM string, gtkModules map[string]bool, qtHasFcitx, qtHasIBus bool) []string {
@@ -442,6 +604,7 @@ func resolveIMEnv(layout config.EnvLayout, getEnv func(string) string, runningIM
 	}
 
 	var out []string
+	forceNoXIM := false
 	curGTK := getEnv("GTK_IM_MODULE")
 	if curGTK == "" {
 		isPureWayland := strings.EqualFold(getEnv("XDG_SESSION_TYPE"), "wayland") &&
@@ -457,39 +620,54 @@ func resolveIMEnv(layout config.EnvLayout, getEnv func(string) string, runningIM
 				picked = "fcitx5"
 			case gtkModules["ibus"] && runningIM == "fcitx5":
 				picked = "ibus"
-			case gtkModules["xim"]:
-				picked = "xim"
 			case len(gtkModules) == 0:
 				picked = "fcitx"
+			default:
+				// Avoid falling back to xim (deadlocks WebKitGTK contenteditable under isolated/C locale).
+				picked = "gtk-im-context-simple"
+				forceNoXIM = true
 			}
 		case "ibus":
 			if !isPureWayland {
 				switch {
 				case gtkModules["ibus"]:
 					picked = "ibus"
-				case gtkModules["xim"]:
-					picked = "xim"
 				case len(gtkModules) == 0:
 					picked = "ibus"
+				default:
+					picked = "gtk-im-context-simple"
+					forceNoXIM = true
 				}
 			}
 		}
 		if picked != "" {
 			out = append(out, "GTK_IM_MODULE="+picked)
 		}
-	} else if len(gtkModules) > 0 && !hasMatchingGTKIMModule(curGTK, gtkModules) {
+	} else if len(gtkModules) > 0 && !hasMatchingGTKIMModule(curGTK, gtkModules, effectiveIM) {
 		updated := curGTK
-		if strings.Contains(curGTK, "fcitx5") && gtkModules["fcitx"] {
+		switch {
+		case strings.Contains(curGTK, "fcitx5") && gtkModules["fcitx"]:
 			updated += ":fcitx"
-		} else if gtkModules["xim"] {
-			updated += ":xim"
+		case strings.Contains(curGTK, "fcitx") && gtkModules["fcitx5"]:
+			updated += ":fcitx5"
+		case (strings.Contains(curGTK, "fcitx5") || strings.Contains(curGTK, "fcitx")) && runningIM == "fcitx5" && gtkModules["ibus"]:
+			updated += ":ibus"
+		default:
+			// Replace missing IM module with gtk-im-context-simple instead of appending :xim,
+			// since xim frequently deadlocks WebKitGTK editors.
+			updated = "gtk-im-context-simple"
+			forceNoXIM = true
 		}
 		if updated != curGTK {
 			out = append(out, "GTK_IM_MODULE="+updated)
 		}
 	}
 
-	if getEnv("XMODIFIERS") == "" {
+	if forceNoXIM {
+		if getEnv("XMODIFIERS") != "@im=none" {
+			out = append(out, "XMODIFIERS=@im=none")
+		}
+	} else if getEnv("XMODIFIERS") == "" {
 		switch effectiveIM {
 		case "fcitx5", "fcitx":
 			out = append(out, "XMODIFIERS=@im=fcitx")
@@ -541,13 +719,19 @@ func inferIMFromEnv(getEnv func(string) string) string {
 	return ""
 }
 
-func hasMatchingGTKIMModule(spec string, available map[string]bool) bool {
+func hasMatchingGTKIMModule(spec string, available map[string]bool, effectiveIM string) bool {
 	for _, tok := range strings.Split(spec, ":") {
 		tok = strings.TrimSpace(tok)
 		if tok == "" {
 			continue
 		}
-		if tok == "wayland" || tok == "gtk-im-context-simple" || tok == "none" || available[tok] {
+		if tok == "wayland" || tok == "gtk-im-context-simple" || tok == "none" {
+			return true
+		}
+		if tok == "xim" && effectiveIM != "" {
+			continue
+		}
+		if available[tok] {
 			return true
 		}
 	}
@@ -556,12 +740,14 @@ func hasMatchingGTKIMModule(spec string, available map[string]bool) bool {
 
 func readAvailableGTK3IMModules(layout config.EnvLayout) map[string]bool {
 	var cacheFiles []string
-	if envCache := os.Getenv("GTK_IM_MODULE_FILE"); envCache != "" {
-		cacheFiles = append(cacheFiles, envCache)
+	if layout.Config.Mode != config.ModeIsolated {
+		if envCache := os.Getenv("GTK_IM_MODULE_FILE"); envCache != "" {
+			cacheFiles = append(cacheFiles, envCache)
+		}
 	}
 	if layout.RootFS != "" {
 		for _, pat := range []string{
-			filepath.Join(layout.RootFS, "usr", "lib", "x86_64-linux-gnu", "gtk-3.0", "*", "immodules.cache"),
+			filepath.Join(layout.RootFS, "usr", "lib", "*", "gtk-3.0", "*", "immodules.cache"),
 			filepath.Join(layout.RootFS, "usr", "lib", "gtk-3.0", "*", "immodules.cache"),
 		} {
 			if matches, err := filepath.Glob(pat); err == nil {
@@ -571,7 +757,7 @@ func readAvailableGTK3IMModules(layout config.EnvLayout) map[string]bool {
 	}
 	if layout.Config.Mode != config.ModeIsolated {
 		for _, pat := range []string{
-			"/usr/lib/x86_64-linux-gnu/gtk-3.0/*/immodules.cache",
+			"/usr/lib/*/gtk-3.0/*/immodules.cache",
 			"/usr/lib/gtk-3.0/*/immodules.cache",
 		} {
 			if matches, err := filepath.Glob(pat); err == nil {

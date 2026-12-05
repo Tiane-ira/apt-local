@@ -267,7 +267,8 @@ func TestGUIEnvVarsAndResolveIMEnv(t *testing.T) {
 		t.Fatalf("resolveIMEnv(fcitx5, unset GTK_IM_MODULE) = %v, want [GTK_IM_MODULE=fcitx]", res)
 	}
 
-	// Isolated runtime missing fcitx5 GTK/Qt modules should append :xim and fallback Qt to ibus when fcitx5 runs.
+	// Isolated runtime missing fcitx5/ibus GTK3 modules must fall back safely to gtk-im-context-simple
+	// and disable XIM (never xim, which deadlocks WebKitGTK editors), while Qt falls back to ibus when available.
 	isolated := config.EnvLayout{Config: config.EnvConfig{Name: "noble", Mode: config.ModeIsolated}}
 	isoMods := map[string]bool{"xim": true, "wayland": true}
 	isoEnv := map[string]string{
@@ -277,8 +278,27 @@ func TestGUIEnvVarsAndResolveIMEnv(t *testing.T) {
 	}
 	resIso := resolveIMEnv(isolated, func(k string) string { return isoEnv[k] }, "fcitx5", isoMods, false, true)
 	gotIso := strings.Join(resIso, ",")
-	if !strings.Contains(gotIso, "GTK_IM_MODULE=fcitx:xim") || !strings.Contains(gotIso, "QT_IM_MODULE=ibus") {
-		t.Fatalf("resolveIMEnv(isolated fallback) = %v", resIso)
+	if !strings.Contains(gotIso, "GTK_IM_MODULE=gtk-im-context-simple") ||
+		!strings.Contains(gotIso, "XMODIFIERS=@im=none") ||
+		!strings.Contains(gotIso, "QT_IM_MODULE=ibus") ||
+		strings.Contains(gotIso, ":xim") {
+		t.Fatalf("resolveIMEnv(isolated safe fallback) = %v", resIso)
+	}
+
+	// Unset GTK_IM_MODULE with only xim available must also avoid xim and select gtk-im-context-simple.
+	resUnset := resolveIMEnv(isolated, func(k string) string { return "" }, "fcitx5", isoMods, false, false)
+	gotUnset := strings.Join(resUnset, ",")
+	if !strings.Contains(gotUnset, "GTK_IM_MODULE=gtk-im-context-simple") ||
+		!strings.Contains(gotUnset, "XMODIFIERS=@im=none") ||
+		strings.Contains(gotUnset, "GTK_IM_MODULE=xim") {
+		t.Fatalf("resolveIMEnv(unset GTK_IM_MODULE, xim-only) = %v", resUnset)
+	}
+
+	// When fcitx5 runs and guest only has ibus GTK3 module, prefer ibus portal over gtk-im-context-simple.
+	resPortal := resolveIMEnv(isolated, func(k string) string { return isoEnv[k] }, "fcitx5", map[string]bool{"ibus": true, "xim": true}, false, true)
+	gotPortal := strings.Join(resPortal, ",")
+	if !strings.Contains(gotPortal, "GTK_IM_MODULE=fcitx:ibus") || strings.Contains(gotPortal, "@im=none") {
+		t.Fatalf("resolveIMEnv(fcitx5 with ibus portal) = %v", resPortal)
 	}
 
 	// Wayland ibus should not force GTK_IM_MODULE=ibus when unset.
@@ -291,5 +311,71 @@ func TestGUIEnvVarsAndResolveIMEnv(t *testing.T) {
 		if strings.HasPrefix(entry, "GTK_IM_MODULE=") {
 			t.Fatalf("expected GTK_IM_MODULE not forced on pure Wayland ibus, got %v", resWL)
 		}
+	}
+}
+
+func TestResolveGuestLocaleEnvAndIsolatedIMCache(t *testing.T) {
+	tmp := t.TempDir()
+	rootfs := filepath.Join(tmp, "rootfs")
+	cUtf8Dir := filepath.Join(rootfs, "usr", "lib", "locale", "C.utf8")
+	if err := os.MkdirAll(cUtf8Dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll C.utf8: %v", err)
+	}
+
+	isolated := config.EnvLayout{
+		Config: config.EnvConfig{Name: "noble", Mode: config.ModeIsolated},
+		RootFS: rootfs,
+	}
+	hostAware := config.EnvLayout{
+		Config: config.EnvConfig{Name: "default", Mode: config.ModeHostAware},
+		RootFS: rootfs,
+	}
+
+	// Unsupported host locale in isolated runtime falls back to C.UTF-8, while built-in C/POSIX stays untouched.
+	envMap := map[string]string{
+		"LANG":    "zh_CN.UTF-8",
+		"LC_TIME": "zh_CN.UTF-8",
+		"LC_ALL":  "",
+	}
+	got := resolveGuestLocaleEnv(isolated, func(k string) string { return envMap[k] })
+	joined := strings.Join(got, ",")
+	if !strings.Contains(joined, "LANG=C.UTF-8") || !strings.Contains(joined, "LC_TIME=C.UTF-8") {
+		t.Fatalf("resolveGuestLocaleEnv(missing zh_CN) = %v", got)
+	}
+
+	// Maintainer scripts setting LC_ALL=C and LANG=C must not be rewritten.
+	maintEnv := map[string]string{
+		"LC_ALL": "C",
+		"LANG":   "C",
+	}
+	if gotMaint := resolveGuestLocaleEnv(isolated, func(k string) string { return maintEnv[k] }); len(gotMaint) != 0 {
+		t.Fatalf("expected C locale preserved, got %v", gotMaint)
+	}
+
+	// Host-aware runtime shares host /usr/lib/locale and should not rewrite LANG.
+	if gotHost := resolveGuestLocaleEnv(hostAware, func(k string) string { return envMap[k] }); len(gotHost) != 0 {
+		t.Fatalf("expected host-aware locale untouched, got %v", gotHost)
+	}
+
+	// Once zh_CN.utf8 exists in guest rootfs, zh_CN.UTF-8 is preserved.
+	if err := os.MkdirAll(filepath.Join(rootfs, "usr", "lib", "locale", "zh_CN.utf8"), 0o755); err != nil {
+		t.Fatalf("MkdirAll zh_CN.utf8: %v", err)
+	}
+	if gotAvail := resolveGuestLocaleEnv(isolated, func(k string) string { return envMap[k] }); len(gotAvail) != 0 {
+		t.Fatalf("expected zh_CN.UTF-8 preserved when present, got %v", gotAvail)
+	}
+
+	// Isolated runtime must ignore host GTK_IM_MODULE_FILE and read only guest immodules.cache.
+	hostCache := filepath.Join(tmp, "host-immodules.cache")
+	_ = os.WriteFile(hostCache, []byte("\"/usr/lib/gtk-3.0/im-fcitx5.so\"\n\"fcitx\" \"Fcitx5\" \"fcitx5\" \"\" \"*\"\n"), 0o644)
+	t.Setenv("GTK_IM_MODULE_FILE", hostCache)
+
+	guestCache := filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu", "gtk-3.0", "3.0.0", "immodules.cache")
+	_ = os.MkdirAll(filepath.Dir(guestCache), 0o755)
+	_ = os.WriteFile(guestCache, []byte("\"/usr/lib/gtk-3.0/im-xim.so\"\n\"xim\" \"X Input Method\" \"gtk30\" \"\" \"*\"\n"), 0o644)
+
+	isoMods := readAvailableGTK3IMModules(isolated)
+	if isoMods["fcitx"] || !isoMods["xim"] {
+		t.Fatalf("expected isolated runtime to ignore host GTK_IM_MODULE_FILE, got %v", isoMods)
 	}
 }

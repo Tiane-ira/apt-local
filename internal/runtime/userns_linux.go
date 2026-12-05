@@ -49,6 +49,7 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 		extraEnv = appendFontconfigEnv(spec.Layout, extraEnv, "/run", false)
 		extraEnv = appendIMEnv(spec.Layout, extraEnv)
 	}
+	extraEnv = appendLocaleEnv(spec.Layout, extraEnv)
 	spec.Args = AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, u.Name())
 
 	payload, err := json.Marshal(spec)
@@ -481,12 +482,15 @@ func mountRuntimeDirs(stage string, spec ExecSpec) error {
 		if xauth := os.Getenv("XAUTHORITY"); xauth != "" {
 			bindFileIfPresent(xauth, filepath.Join(stage, strings.TrimPrefix(xauth, "/")))
 		}
-		if dbusSock := DBusUnixSocketPath(os.Getenv("DBUS_SESSION_BUS_ADDRESS")); dbusSock != "" {
+		if dbusSock := DBusUnixSocketPath(EffectiveDBusSessionAddress()); dbusSock != "" {
 			bindFileIfPresent(dbusSock, filepath.Join(stage, strings.TrimPrefix(dbusSock, "/")))
 		}
 		if spec.Layout.Config.Mode == config.ModeIsolated {
-			if _, err := os.Stat(filepath.Join(stage, "etc", "machine-id")); os.IsNotExist(err) {
+			if _, err := os.Stat("/etc/machine-id"); err == nil {
 				bindFileIfPresent("/etc/machine-id", filepath.Join(stage, "etc", "machine-id"))
+				if _, err := os.Stat(filepath.Join(stage, "var", "lib", "dbus", "machine-id")); err == nil {
+					bindFileIfPresent("/etc/machine-id", filepath.Join(stage, "var", "lib", "dbus", "machine-id"))
+				}
 			}
 		}
 		for _, fm := range CollectHostFontMounts(spec.Layout.Config.Mode) {

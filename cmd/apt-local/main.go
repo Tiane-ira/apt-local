@@ -39,6 +39,12 @@ func main() {
 				os.Exit(1)
 			}
 			os.Exit(0)
+		case "__internal-secret-service":
+			if err := aptruntime.RunInternalSecretService(); err != nil {
+				fmt.Fprintf(os.Stderr, "apt-local internal-secret-service: %v\n", err)
+				os.Exit(1)
+			}
+			os.Exit(0)
 		}
 	}
 
@@ -1679,6 +1685,9 @@ func executeCommand(ctx context.Context, useRuntime bool, backendOverride string
 	}
 	if !gui && aptruntime.HasDisplaySession() && aptruntime.ShouldAutoEnableGUI(layout, command) {
 		gui = true
+	}
+	if gui {
+		aptruntime.EnsureSecretService(mgr.Paths.DataDir)
 	}
 	preferred := layout.Config.Backend
 	if backendOverride != "" {

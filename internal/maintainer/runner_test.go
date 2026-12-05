@@ -14,6 +14,7 @@ import (
 
 type stubBackend struct {
 	lastSpec aptruntime.ExecSpec
+	specs    []aptruntime.ExecSpec
 	exitCode int
 }
 
@@ -21,6 +22,7 @@ func (s *stubBackend) Name() string { return "stub" }
 
 func (s *stubBackend) Exec(_ context.Context, spec aptruntime.ExecSpec) (int, error) {
 	s.lastSpec = spec
+	s.specs = append(s.specs, spec)
 	return s.exitCode, nil
 }
 
@@ -127,5 +129,39 @@ func TestSyncAlternativesAndBinDiff(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(layout.RootFS, "etc", "alternatives", "utools")); !os.IsNotExist(err) {
 		t.Fatalf("expected /etc/alternatives/utools removed, err=%v", err)
+	}
+}
+
+func TestRunPostInstallTriggersUpdatesIMCaches(t *testing.T) {
+	tmp := t.TempDir()
+	rootfs := filepath.Join(tmp, "rootfs")
+	gtkQuery := filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu", "libgtk-3-0t64", "gtk-query-immodules-3.0")
+	gioQuery := filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu", "glib-2.0", "gio-querymodules")
+	gtk4ImDir := filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu", "gtk-4.0", "4.0.0", "immodules")
+	for _, dir := range []string{filepath.Dir(gtkQuery), filepath.Dir(gioQuery), gtk4ImDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll %s: %v", dir, err)
+		}
+	}
+	_ = os.WriteFile(gtkQuery, []byte("bin"), 0o755)
+	_ = os.WriteFile(gioQuery, []byte("bin"), 0o755)
+
+	layout := config.EnvLayout{
+		Config: config.EnvConfig{Name: "noble", Mode: config.ModeIsolated},
+		RootFS: rootfs,
+	}
+	sb := &stubBackend{}
+	RunPostInstallTriggers(context.Background(), sb, layout)
+
+	var cmds []string
+	for _, sp := range sb.specs {
+		cmds = append(cmds, sp.Command+" "+strings.Join(sp.Args, " "))
+	}
+	joined := strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "/usr/lib/x86_64-linux-gnu/libgtk-3-0t64/gtk-query-immodules-3.0 --update-cache") {
+		t.Fatalf("expected gtk-query-immodules-3.0 --update-cache trigger, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "/usr/lib/x86_64-linux-gnu/glib-2.0/gio-querymodules /usr/lib/x86_64-linux-gnu/gtk-4.0/4.0.0/immodules") {
+		t.Fatalf("expected gio-querymodules trigger for gtk-4.0 immodules, got:\n%s", joined)
 	}
 }

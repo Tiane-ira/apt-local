@@ -147,6 +147,85 @@ func RunPostInstallTriggers(ctx context.Context, backend aptruntime.Backend, lay
 			})
 		}
 	}
+
+	if gtkQuery := findGuestBinary(layout.RootFS,
+		[]string{
+			"/usr/lib/x86_64-linux-gnu/libgtk-3-0t64/gtk-query-immodules-3.0",
+			"/usr/lib/x86_64-linux-gnu/libgtk-3-0/gtk-query-immodules-3.0",
+			"/usr/lib/gtk-3-0/gtk-query-immodules-3.0",
+			"/usr/bin/gtk-query-immodules-3.0",
+		},
+		[]string{filepath.Join(layout.RootFS, "usr", "lib", "*", "libgtk-3-0*", "gtk-query-immodules-3.0")},
+	); gtkQuery != "" {
+		if layout.Config.Mode == config.ModeIsolated ||
+			hasAnyMatch(filepath.Join(layout.RootFS, "usr", "lib", "*", "gtk-3.0", "*", "immodules", "*.so")) ||
+			hasAnyMatch(filepath.Join(layout.RootFS, "usr", "lib", "gtk-3.0", "*", "immodules", "*.so")) {
+			_, _ = backend.Exec(ctx, aptruntime.ExecSpec{
+				Layout:   layout,
+				Command:  gtkQuery,
+				Args:     []string{"--update-cache"},
+				Cwd:      "/",
+				FakeRoot: true,
+			})
+		}
+	}
+
+	if gioQuery := findGuestBinary(layout.RootFS,
+		[]string{
+			"/usr/lib/x86_64-linux-gnu/glib-2.0/gio-querymodules",
+			"/usr/bin/gio-querymodules",
+		},
+		[]string{filepath.Join(layout.RootFS, "usr", "lib", "*", "glib-2.0", "gio-querymodules")},
+	); gioQuery != "" {
+		for _, pat := range []string{
+			filepath.Join(layout.RootFS, "usr", "lib", "*", "gtk-4.0", "*", "immodules"),
+			filepath.Join(layout.RootFS, "usr", "lib", "*", "gio", "modules"),
+		} {
+			matches, _ := filepath.Glob(pat)
+			for _, hostDir := range matches {
+				rel, err := filepath.Rel(layout.RootFS, hostDir)
+				if err != nil {
+					continue
+				}
+				guestDir := "/" + filepath.ToSlash(rel)
+				_, _ = backend.Exec(ctx, aptruntime.ExecSpec{
+					Layout:   layout,
+					Command:  gioQuery,
+					Args:     []string{guestDir},
+					Cwd:      "/",
+					FakeRoot: true,
+				})
+			}
+		}
+	}
+}
+
+func findGuestBinary(rootfs string, guestCandidates []string, hostGlobs []string) string {
+	for _, guestPath := range guestCandidates {
+		hostPath := filepath.Join(rootfs, filepath.FromSlash(strings.TrimPrefix(guestPath, "/")))
+		if info, err := os.Stat(hostPath); err == nil && !info.IsDir() {
+			return guestPath
+		}
+	}
+	for _, pat := range hostGlobs {
+		matches, err := filepath.Glob(pat)
+		if err != nil {
+			continue
+		}
+		for _, hostPath := range matches {
+			if info, err := os.Stat(hostPath); err == nil && !info.IsDir() {
+				if rel, rErr := filepath.Rel(rootfs, hostPath); rErr == nil {
+					return "/" + filepath.ToSlash(rel)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func hasAnyMatch(pat string) bool {
+	matches, err := filepath.Glob(pat)
+	return err == nil && len(matches) > 0
 }
 
 func syncGuestDpkgStatus(layout config.EnvLayout) {
