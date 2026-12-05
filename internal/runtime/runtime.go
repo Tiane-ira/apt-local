@@ -7,23 +7,16 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/apt-local/apt-local/internal/assets"
 	"github.com/apt-local/apt-local/internal/config"
 )
 
-// Capabilities describes kernel & userspace virtualization capabilities on the host.
+// Capabilities describes Linux namespace & overlay capabilities on the host.
 type Capabilities struct {
 	GOOS            string `json:"goos"`
 	UserNS          bool   `json:"userns"`
 	UserNSNote      string `json:"userns_note,omitempty"`
 	KernelOverlayFS bool   `json:"kernel_overlayfs"`
 	OverlayNote     string `json:"overlay_note,omitempty"`
-	FUSEDevice      bool   `json:"fuse_device"`
-	PtraceAllowed   bool   `json:"ptrace_allowed"`
-	EmbeddedPRoot   bool   `json:"embedded_proot"`
-	EmbeddedFuseOvl bool   `json:"embedded_fuse_overlayfs"`
-	PRootPath       string `json:"proot_path,omitempty"`
-	FuseOverlayPath string `json:"fuse_overlay_path,omitempty"`
 }
 
 // ExecSpec describes a command execution inside an apt-local environment.
@@ -35,8 +28,8 @@ type ExecSpec struct {
 	EnvVars        []string         `json:"env_vars,omitempty"`
 	Interactive    bool             `json:"interactive"`
 	GUIPassthrough bool             `json:"gui_passthrough"`
+	FakeRoot       bool             `json:"fake_root,omitempty"`
 	UseKernelOvl   bool             `json:"use_kernel_ovl"`
-	FuseOverlayBin string           `json:"fuse_overlay_bin,omitempty"`
 }
 
 // Backend executes commands inside a virtualized or prefixed environment.
@@ -58,36 +51,11 @@ func Debugf(format string, args ...any) {
 	}
 }
 
-// DetectCapabilitiesWithLibexec probes kernel capabilities and checks embedded/system proot & fuse-overlayfs.
-func DetectCapabilitiesWithLibexec(libexecDir string) Capabilities {
-	caps := DetectCapabilities()
-	caps.EmbeddedPRoot = assets.HasEmbeddedTool("proot")
-	caps.EmbeddedFuseOvl = assets.HasEmbeddedTool("fuse-overlayfs")
-
-	if p, _, err := assets.ResolveTool("proot", libexecDir); err == nil {
-		caps.PRootPath = p
-	}
-	if p, _, err := assets.ResolveTool("fuse-overlayfs", libexecDir); err == nil {
-		caps.FuseOverlayPath = p
-	}
-	return caps
-}
-
-// SelectBackend chooses the appropriate runtime backend given environment preference and host capabilities.
+// SelectBackend chooses between UserNS (with Kernel OverlayFS) and Prefix fallback.
 func SelectBackend(preferred string, caps Capabilities) (Backend, error) {
 	if preferred == "" || preferred == config.BackendAuto {
 		if caps.UserNS {
-			fuseBin := ""
-			if !caps.KernelOverlayFS && caps.FUSEDevice {
-				fuseBin = caps.FuseOverlayPath
-			}
-			return &UserNSBackend{
-				UseKernelOverlay: caps.KernelOverlayFS,
-				FuseOverlayBin:   fuseBin,
-			}, nil
-		}
-		if caps.PRootPath != "" && caps.PtraceAllowed {
-			return &PRootBackend{PRootBin: caps.PRootPath}, nil
+			return &UserNSBackend{UseKernelOverlay: caps.KernelOverlayFS}, nil
 		}
 		return &PrefixBackend{}, nil
 	}
@@ -97,22 +65,7 @@ func SelectBackend(preferred string, caps Capabilities) (Backend, error) {
 		if !caps.UserNS {
 			return nil, fmt.Errorf("userns backend requested but unavailable: %s", caps.UserNSNote)
 		}
-		fuseBin := ""
-		if !caps.KernelOverlayFS && caps.FUSEDevice {
-			fuseBin = caps.FuseOverlayPath
-		}
-		return &UserNSBackend{
-			UseKernelOverlay: caps.KernelOverlayFS,
-			FuseOverlayBin:   fuseBin,
-		}, nil
-	case config.BackendPRoot:
-		if caps.PRootPath == "" {
-			return nil, fmt.Errorf("proot backend requested but proot binary is unavailable")
-		}
-		if !caps.PtraceAllowed {
-			return nil, fmt.Errorf("proot backend requested but ptrace is disallowed on this host")
-		}
-		return &PRootBackend{PRootBin: caps.PRootPath}, nil
+		return &UserNSBackend{UseKernelOverlay: caps.KernelOverlayFS}, nil
 	case config.BackendPrefix:
 		return &PrefixBackend{}, nil
 	default:
@@ -154,7 +107,7 @@ func ResolveCommandInRootFS(rootfs, cmd string) string {
 	}
 	for _, rel := range candidates {
 		full := filepath.Join(rootfs, rel)
-		if info, err := os.Stat(full); err == nil && !info.IsDir() {
+		if info, err := os.Lstat(full); err == nil && !info.IsDir() {
 			return "/" + filepath.ToSlash(rel)
 		}
 	}

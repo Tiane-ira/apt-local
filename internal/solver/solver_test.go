@@ -195,3 +195,78 @@ func TestResolveLockedCoreAndNonCoreUpgrade(t *testing.T) {
 		t.Fatalf("expected locked core Breaks error, got %+v", breakPlan)
 	}
 }
+
+func TestResolvePreferPoolOverUserAndReverseDepCheck(t *testing.T) {
+	userPkgs := map[string]db.InstalledPackage{
+		"libc6": {
+			Source: "user",
+			Meta:   deb.PackageMeta{Package: "libc6", Version: "2.39-1", Architecture: "amd64"},
+		},
+		"libdep": {
+			Source: "user",
+			Meta:   deb.PackageMeta{Package: "libdep", Version: "1.0-1", Architecture: "amd64"},
+		},
+		"existing-app": {
+			Source: "user",
+			Meta: deb.PackageMeta{
+				Package:      "existing-app",
+				Version:      "1.0-1",
+				Architecture: "amd64",
+				Depends:      []deb.DepClause{{{Name: "libdep", Op: "<<", Version: "2.0"}}},
+			},
+		},
+	}
+
+	// Pool upgrades libdep to 1.5-1 (compatible with existing-app << 2.0) and adds newtool (same-unversioned dep on libdep).
+	compatPool := []Candidate{
+		{
+			DebPath: "libdep-1.5.deb",
+			Meta:    deb.PackageMeta{Package: "libdep", Version: "1.5-1", Architecture: "amd64"},
+		},
+		{
+			DebPath: "newtool.deb",
+			Meta: deb.PackageMeta{
+				Package:      "newtool",
+				Version:      "1.0-1",
+				Architecture: "amd64",
+				Depends: []deb.DepClause{
+					{{Name: "libc6", Op: ">=", Version: "2.38"}},
+					{{Name: "libdep"}},
+				},
+			},
+		},
+	}
+
+	plan := Resolve([]string{"libdep", "newtool"}, Options{
+		TargetArch:         "amd64",
+		UserPkgs:           userPkgs,
+		Pool:               compatPool,
+		PreferPoolOverUser: true,
+	})
+	if !plan.OK() {
+		t.Fatalf("expected clean overwrite plan, got missing=%v conflicts=%v", plan.Missing, plan.Conflicts)
+	}
+	if len(plan.InstallOrder) != 2 || plan.InstallOrder[0].Meta.Package != "libdep" || plan.InstallOrder[1].Meta.Package != "newtool" {
+		t.Fatalf("expected libdep overwritten before newtool, got %+v", plan.InstallOrder)
+	}
+	if len(plan.FromUser) != 1 || plan.FromUser[0] != "libc6" {
+		t.Fatalf("expected only libc6 reused from user, got %v", plan.FromUser)
+	}
+
+	// Upgrading libdep to 2.0-1 must fail because existing-app requires libdep (<< 2.0).
+	breakingPool := []Candidate{
+		{
+			DebPath: "libdep-2.0.deb",
+			Meta:    deb.PackageMeta{Package: "libdep", Version: "2.0-1", Architecture: "amd64"},
+		},
+	}
+	badPlan := Resolve([]string{"libdep"}, Options{
+		TargetArch:         "amd64",
+		UserPkgs:           userPkgs,
+		Pool:               breakingPool,
+		PreferPoolOverUser: true,
+	})
+	if badPlan.OK() || len(badPlan.Conflicts) == 0 {
+		t.Fatalf("expected reverse dependency conflict against existing-app, got %+v", badPlan)
+	}
+}

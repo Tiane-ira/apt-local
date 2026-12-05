@@ -3,10 +3,8 @@
 # 语法说明：
 #   - 每行一个包名，支持以 # 开头的整行注释和行内注释
 #   - 互斥 / ABI 过渡包组用 | 分隔，按顺序选择仓库中首个可用包（如 libssl3t64|libssl3|libssl1.1）
-#   - [common]  分段（默认分段）：minimal 与 common 模式均包含的基础系统与通用共享库
-#   - [desktop] 分段：仅 common 模式包含的桌面 / X11 / Wayland / GTK / WebView / Qt 依赖（minimal 模式跳过）
 
-[common]
+# 基础系统与运行时核心
 base-files
 base-passwd
 perl-base
@@ -69,8 +67,7 @@ libunistring5|libunistring2
 libffi8|libffi7
 mawk|gawk
 
-[desktop]
-# X11 / XCB / XKB
+# 桌面 / X11 / XCB / XKB
 libx11-6
 libx11-xcb1
 libxcb1

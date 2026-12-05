@@ -8,7 +8,7 @@ import (
 	"github.com/apt-local/apt-local/internal/deb"
 )
 
-func TestStoreRecordInstallRemoveAndSnapshot(t *testing.T) {
+func TestStoreRecordInstallAndRemove(t *testing.T) {
 	tmp := t.TempDir()
 	hostStatus := filepath.Join(tmp, "host-status")
 	hostData := "Package: libc6\n" +
@@ -69,22 +69,6 @@ func TestStoreRecordInstallRemoveAndSnapshot(t *testing.T) {
 	files, err := store.ReadFilesList("jq")
 	if err != nil || len(files) != 1 || files[0] != "/usr/bin/jq" {
 		t.Fatalf("ReadFilesList = %v, err=%v", files, err)
-	}
-
-	snap, err := ExportSnapshot(hostStatus, store, "GLIBC_2.35")
-	if err != nil {
-		t.Fatalf("ExportSnapshot: %v", err)
-	}
-	snapPath := filepath.Join(tmp, "host.snap")
-	if err := WriteSnapshot(snapPath, snap); err != nil {
-		t.Fatalf("WriteSnapshot: %v", err)
-	}
-	loadedSnap, loadedPkgs, err := LoadSnapshot(snapPath)
-	if err != nil {
-		t.Fatalf("LoadSnapshot: %v", err)
-	}
-	if loadedSnap.HostGlibc != "GLIBC_2.35" || len(loadedPkgs) != 2 {
-		t.Fatalf("unexpected loaded snapshot: %+v, pkgs=%d", loadedSnap, len(loadedPkgs))
 	}
 
 	if err := store.RecordRemove("jq", false); err != nil {

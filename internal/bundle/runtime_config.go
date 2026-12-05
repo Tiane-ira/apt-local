@@ -19,15 +19,14 @@ type PackageChoice []string
 
 // RuntimePackageList represents a parsed runtime package configuration file.
 type RuntimePackageList struct {
-	BaseEntries    []PackageChoice
-	DesktopEntries []PackageChoice
-	ExposeShims    []string
+	Entries     []PackageChoice
+	ExposeShims []string
 }
 
 // ParseRuntimePackageList parses a plain-text runtime package list (.list).
 func ParseRuntimePackageList(data []byte) (RuntimePackageList, error) {
 	var out RuntimePackageList
-	section := "common"
+	section := "packages"
 
 	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
@@ -73,12 +72,7 @@ func ParseRuntimePackageList(data []byte) (RuntimePackageList, error) {
 			}
 			choice = append(choice, alt)
 		}
-
-		if section == "desktop" {
-			out.DesktopEntries = append(out.DesktopEntries, choice)
-		} else {
-			out.BaseEntries = append(out.BaseEntries, choice)
-		}
+		out.Entries = append(out.Entries, choice)
 	}
 
 	out.ExposeShims = normalizeExposeShims(out.ExposeShims)
@@ -104,6 +98,7 @@ func LoadRuntimePackageList(explicitPath, defaultRelPath string, fallback []byte
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		candidates = append(candidates, filepath.Join(filepath.Dir(exe), defaultRelPath))
 	}
+	candidates = append(candidates, filepath.Base(defaultRelPath))
 	for _, cand := range candidates {
 		data, err := os.ReadFile(cand)
 		if err == nil {
@@ -134,27 +129,18 @@ func loadDefaultAndDeltaConfigs(defaultPath, deltaPath string) (defCfg, deltaCfg
 	return defCfg, deltaCfg, defSrc, deltaSrc, nil
 }
 
-// HasPackageEntries reports whether the config specifies any package entries for the active profile.
-func (l RuntimePackageList) HasPackageEntries(includeDesktop bool) bool {
-	if len(l.BaseEntries) > 0 {
-		return true
-	}
-	return includeDesktop && len(l.DesktopEntries) > 0
+// HasPackageEntries reports whether the config specifies any package entries.
+func (l RuntimePackageList) HasPackageEntries() bool {
+	return len(l.Entries) > 0
 }
 
 // SelectPackages resolves package names and preference groups against availablePkgs.
 // When requireAll is false (default config), unavailable packages are skipped (except libc6).
 // When requireAll is true (delta config), single packages and fallback choices are always returned
 // so missing packages surface as solver errors.
-func (l RuntimePackageList) SelectPackages(availablePkgs map[string]bool, includeDesktop, requireAll bool) []string {
-	entries := make([]PackageChoice, 0, len(l.BaseEntries)+len(l.DesktopEntries))
-	entries = append(entries, l.BaseEntries...)
-	if includeDesktop {
-		entries = append(entries, l.DesktopEntries...)
-	}
-
-	seen := make(map[string]bool, len(entries))
-	out := make([]string, 0, len(entries))
+func (l RuntimePackageList) SelectPackages(availablePkgs map[string]bool, requireAll bool) []string {
+	seen := make(map[string]bool, len(l.Entries))
+	out := make([]string, 0, len(l.Entries))
 	add := func(name string) {
 		if name == "" || seen[name] {
 			return
@@ -163,7 +149,7 @@ func (l RuntimePackageList) SelectPackages(availablePkgs map[string]bool, includ
 		out = append(out, name)
 	}
 
-	for _, choice := range entries {
+	for _, choice := range l.Entries {
 		if len(choice) == 0 {
 			continue
 		}

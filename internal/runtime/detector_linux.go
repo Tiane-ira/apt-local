@@ -12,7 +12,7 @@ import (
 	"syscall"
 )
 
-// DetectCapabilities probes Linux user namespaces, kernel overlayfs, /dev/fuse, and ptrace support.
+// DetectCapabilities probes Linux user namespaces and kernel overlayfs support.
 func DetectCapabilities() Capabilities {
 	caps := Capabilities{
 		GOOS: runtime.GOOS,
@@ -25,12 +25,6 @@ func DetectCapabilities() Capabilities {
 		caps.OverlayNote = "skipped (userns unavailable)"
 	}
 
-	if f, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0); err == nil {
-		_ = f.Close()
-		caps.FUSEDevice = true
-	}
-
-	caps.PtraceAllowed = probePtracePolicy()
 	return caps
 }
 
@@ -79,25 +73,12 @@ func probeKernelOverlay() (bool, string) {
 		rel := int8SliceToString(uts.Release[:])
 		if major, minor, ok := parseKernelMajorMinor(rel); ok {
 			if major < 5 || (major == 5 && minor < 11) {
-				return false, fmt.Sprintf("kernel %s < 5.11 (requires fuse-overlayfs or bind-merge)", rel)
+				return false, fmt.Sprintf("kernel %s < 5.11 (using bind-merge fallback)", rel)
 			}
 			return true, fmt.Sprintf("kernel %s >= 5.11", rel)
 		}
 	}
 	return false, "unable to parse kernel version"
-}
-
-func probePtracePolicy() bool {
-	data, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope")
-	if err != nil {
-		return true
-	}
-	val, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		return true
-	}
-	// ptrace_scope 0 or 1 allows tracing direct child processes (sufficient for PRoot).
-	return val <= 1
 }
 
 func int8SliceToString(s []int8) string {

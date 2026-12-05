@@ -29,7 +29,6 @@ import (
 
 const (
 	FormatVersion    = 1
-	KindApp          = "app"
 	KindRuntime      = "runtime"
 	KindRuntimeDelta = "runtime-delta"
 )
@@ -60,20 +59,17 @@ type Manifest struct {
 	Packages         []BundledPackage `json:"packages"`
 }
 
-// PackOptions configures online dependency resolution and offline bundle creation.
+// PackOptions configures online dependency resolution and runtime archive creation.
 type PackOptions struct {
-	Kind              string // ""/"app", "runtime", or "runtime-delta"
-	Profile           string // "minimal", "common" (default for runtime), or "full"
-	Mode              string
+	Kind              string // "runtime" (default) or "runtime-delta"
 	Distro            string
 	Mirror            string
 	IncludeUniverse   bool
 	Roots             []string
 	Sources           []repo.Source
 	ClientOpts        repo.ClientOptions
-	SnapshotPath      string
-	DefaultConfigPath string   // Optional override path for config/runtime-default.list
-	DeltaConfigPath   string   // Optional override path for config/runtime-delta.list
+	DefaultConfigPath string   // Optional override path for config/runtime-default.list (--base-config)
+	DeltaConfigPath   string   // Optional override path for config/runtime-delta.list (--delta-config)
 	BaseRuntimePaths  []string // Existing .runtime.tar.zst / .runtime-delta.tar.zst baselines for runtime-delta
 	ExposeShims       []string // Optional CLI command names recommended to expose as shims
 	LockedPkgs        map[string]bool
@@ -239,45 +235,35 @@ func logPack(opts PackOptions, format string, args ...any) {
 	}
 }
 
-// Pack resolves dependencies against APT repositories (and optional host snapshot),
-// downloads all required .deb files, and writes a zstd-compressed offline bundle.
+// Pack resolves dependencies against APT repositories, downloads all required .deb files,
+// and writes a zstd-compressed runtime or runtime-delta archive.
 func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
-	var hostPkgs map[string]db.InstalledPackage
-	var hostGlibc string
-	var defCfg, deltaCfg RuntimePackageList
-	var hasRuntimeConfig bool
-
-	if opts.Kind == KindRuntime || opts.Kind == KindRuntimeDelta {
-		var defSrc, deltaSrc string
-		var err error
-		defCfg, deltaCfg, defSrc, deltaSrc, err = loadDefaultAndDeltaConfigs(opts.DefaultConfigPath, opts.DeltaConfigPath)
-		if err != nil {
-			return Manifest{}, err
-		}
-		hasRuntimeConfig = true
-		if opts.Profile == "" {
-			opts.Profile = "common"
-		}
-		logPack(opts, "[runtime-config] default=%s (%d base, %d desktop), delta=%s (%d base, %d desktop)",
-			defSrc, len(defCfg.BaseEntries), len(defCfg.DesktopEntries),
-			deltaSrc, len(deltaCfg.BaseEntries), len(deltaCfg.DesktopEntries))
-
-		if len(deltaCfg.ExposeShims) > 0 {
-			opts.ExposeShims = append(append([]string(nil), opts.ExposeShims...), deltaCfg.ExposeShims...)
-		}
-		if opts.Kind == KindRuntime && len(defCfg.ExposeShims) > 0 {
-			opts.ExposeShims = append(append([]string(nil), opts.ExposeShims...), defCfg.ExposeShims...)
-		}
+	if opts.Kind == "" {
+		opts.Kind = KindRuntime
+	}
+	if opts.Kind != KindRuntime && opts.Kind != KindRuntimeDelta {
+		return Manifest{}, fmt.Errorf("unsupported archive kind %q (expected %q or %q)", opts.Kind, KindRuntime, KindRuntimeDelta)
 	}
 
-	includeDesktop := opts.Profile != "minimal"
+	var hostPkgs map[string]db.InstalledPackage
+	var hostGlibc string
 
-	switch opts.Kind {
-	case KindRuntime:
-		opts.Mode = config.ModeIsolated
-	case KindRuntimeDelta:
-		opts.Mode = config.ModeIsolated
-		if len(opts.Roots) == 0 && !deltaCfg.HasPackageEntries(includeDesktop) {
+	defCfg, deltaCfg, defSrc, deltaSrc, err := loadDefaultAndDeltaConfigs(opts.DefaultConfigPath, opts.DeltaConfigPath)
+	if err != nil {
+		return Manifest{}, err
+	}
+	logPack(opts, "[runtime-config] default=%s (%d entries), delta=%s (%d entries)",
+		defSrc, len(defCfg.Entries), deltaSrc, len(deltaCfg.Entries))
+
+	if len(deltaCfg.ExposeShims) > 0 {
+		opts.ExposeShims = append(append([]string(nil), opts.ExposeShims...), deltaCfg.ExposeShims...)
+	}
+	if opts.Kind == KindRuntime && len(defCfg.ExposeShims) > 0 {
+		opts.ExposeShims = append(append([]string(nil), opts.ExposeShims...), defCfg.ExposeShims...)
+	}
+
+	if opts.Kind == KindRuntimeDelta {
+		if len(opts.Roots) == 0 && !deltaCfg.HasPackageEntries() {
 			return Manifest{}, fmt.Errorf("runtime-delta requires at least one package in %s or CLI arguments", DeltaRuntimeConfigRelPath)
 		}
 		if len(opts.BaseRuntimePaths) > 0 {
@@ -297,23 +283,16 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 		}
 	}
 
-	if opts.Mode == "" {
-		opts.Mode = config.ModeHostAware
-	}
-	if err := config.ValidateMode(opts.Mode); err != nil {
-		return Manifest{}, err
-	}
 	if len(opts.Sources) == 0 {
 		if opts.Distro == "" {
 			return Manifest{}, fmt.Errorf("either sources or distro preset must be specified")
 		}
-		hasExtraRoots := len(opts.Roots) > 0 || (hasRuntimeConfig && deltaCfg.HasPackageEntries(includeDesktop))
-		mainOnly := opts.Kind == KindRuntime && opts.Profile == "minimal" && !opts.IncludeUniverse && !hasExtraRoots
-		srcs, err := repo.PresetSourcesWithOptions(opts.Distro, opts.Mirror, mainOnly)
+		hasExtraRoots := len(opts.Roots) > 0 || deltaCfg.HasPackageEntries()
+		srcs, err := repo.PresetSourcesWithOptions(opts.Distro, opts.Mirror, false)
 		if err != nil {
 			return Manifest{}, err
 		}
-		if opts.Kind == KindRuntime && !mainOnly && !opts.IncludeUniverse && !hasExtraRoots {
+		if !opts.IncludeUniverse && !hasExtraRoots {
 			for i := range srcs {
 				var filtered []string
 				for _, comp := range srcs[i].Components {
@@ -327,15 +306,6 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 			}
 		}
 		opts.Sources = srcs
-	}
-
-	if opts.SnapshotPath != "" && opts.Kind != KindRuntime && opts.Kind != KindRuntimeDelta {
-		snap, pkgs, err := db.LoadSnapshot(opts.SnapshotPath)
-		if err != nil {
-			return Manifest{}, err
-		}
-		hostPkgs = pkgs
-		hostGlibc = snap.HostGlibc
 	}
 
 	clientOpts := opts.ClientOpts
@@ -359,7 +329,6 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 	entryByKey := make(map[string]repo.IndexEntry, len(allEntries))
 	availablePkgs := make(map[string]bool, len(allEntries))
 	pool := make([]solver.Candidate, 0, len(allEntries))
-	essentialRoots := make(map[string]bool)
 
 	for _, e := range allEntries {
 		key := e.Meta.Package + "=" + e.Meta.Version
@@ -368,45 +337,25 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 		pool = append(pool, solver.Candidate{
 			Meta: e.Meta,
 		})
-		if opts.Mode == config.ModeIsolated && ((opts.Kind != KindRuntime && opts.Kind != KindRuntimeDelta) || opts.Profile == "full") {
-			if e.Meta.Essential || e.Meta.Package == "dpkg" || e.Meta.Package == "libc6" || e.Meta.Package == "bash" {
-				essentialRoots[e.Meta.Package] = true
-			}
-		}
 	}
 
 	var roots []string
 	switch opts.Kind {
 	case KindRuntime:
-		defRoots := defCfg.SelectPackages(availablePkgs, includeDesktop, false)
-		for _, pkg := range defRoots {
-			essentialRoots[pkg] = true
-		}
-		logPack(opts, "[runtime] selected %d default runtime root packages (profile=%s)", len(defRoots), opts.Profile)
-
-		var ess []string
-		for name := range essentialRoots {
-			ess = append(ess, name)
-		}
-		sort.Strings(ess)
-
-		deltaRoots := deltaCfg.SelectPackages(availablePkgs, includeDesktop, true)
+		defRoots := defCfg.SelectPackages(availablePkgs, false)
+		logPack(opts, "[runtime] selected %d default runtime root packages", len(defRoots))
+		deltaRoots := deltaCfg.SelectPackages(availablePkgs, true)
 		if len(deltaRoots) > 0 {
 			logPack(opts, "[runtime] merging %d incremental runtime root packages into full runtime", len(deltaRoots))
 		}
-		roots = mergeUniqueStrings(ess, deltaRoots, opts.Roots)
+		roots = mergeUniqueStrings(defRoots, deltaRoots, opts.Roots)
+		if len(roots) == 0 {
+			return Manifest{}, fmt.Errorf("runtime requires at least one package in %s, %s, or CLI arguments", DefaultRuntimeConfigRelPath, DeltaRuntimeConfigRelPath)
+		}
 	case KindRuntimeDelta:
 		if len(opts.BaseRuntimePaths) == 0 {
-			defaultRoots := defCfg.SelectPackages(availablePkgs, includeDesktop, false)
-			if opts.Profile == "full" {
-				var ess []string
-				for name := range essentialRoots {
-					ess = append(ess, name)
-				}
-				sort.Strings(ess)
-				defaultRoots = mergeUniqueStrings(ess, defaultRoots)
-			}
-			logPack(opts, "[runtime-delta] resolving default config baseline (%d root packages, profile=%s)...", len(defaultRoots), opts.Profile)
+			defaultRoots := defCfg.SelectPackages(availablePkgs, false)
+			logPack(opts, "[runtime-delta] resolving default config baseline (%d root packages)...", len(defaultRoots))
 			basePlan := solver.Resolve(defaultRoots, solver.Options{
 				TargetArch: "amd64",
 				Pool:       pool,
@@ -428,21 +377,8 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 				len(hostPkgs), opts.Distro, hostGlibc)
 		}
 
-		deltaRoots := deltaCfg.SelectPackages(availablePkgs, includeDesktop, true)
+		deltaRoots := deltaCfg.SelectPackages(availablePkgs, true)
 		roots = mergeUniqueStrings(deltaRoots, opts.Roots)
-	default:
-		roots = append([]string(nil), opts.Roots...)
-		// If packing an isolated app delta against an existing runtime (which already has libc6),
-		// skip re-including essential roots.
-		_, snapshotHasLibc := hostPkgs["libc6"]
-		if opts.Mode == config.ModeIsolated && !snapshotHasLibc {
-			var ess []string
-			for name := range essentialRoots {
-				ess = append(ess, name)
-			}
-			sort.Strings(ess)
-			roots = append(ess, roots...)
-		}
 	}
 
 	solverOpts := solver.Options{
@@ -457,7 +393,7 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 			locked = DefaultLockedRuntimeCorePackages()
 		}
 		solverOpts.LockedPkgs = locked
-		solverOpts.SkipInstalledRoots = true
+		solverOpts.SkipSameVersionRoots = true
 		solverOpts.CheckHostConflicts = true
 	}
 
@@ -469,11 +405,14 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 			return Manifest{}, fmt.Errorf("cannot build incremental runtime patch due to locked core package incompatibility:\n  %s\nPlease rebuild a full runtime instead:\n  apt-local runtime pack --distro %s %s",
 				strings.Join(msgs, "\n  "), opts.Distro, strings.Join(roots, " "))
 		}
-		return Manifest{}, fmt.Errorf("cannot resolve bundle dependencies:\n  %s", strings.Join(msgs, "\n  "))
+		return Manifest{}, fmt.Errorf("cannot resolve runtime dependencies:\n  %s", strings.Join(msgs, "\n  "))
 	}
-	if opts.Kind == KindRuntimeDelta && len(plan.InstallOrder) == 0 {
-		return Manifest{}, fmt.Errorf("all requested packages (%s) are already satisfied by the base runtime; nothing to pack",
-			strings.Join(roots, ", "))
+	if len(plan.InstallOrder) == 0 {
+		if opts.Kind == KindRuntimeDelta {
+			return Manifest{}, fmt.Errorf("all requested packages (%s) are already satisfied by the base runtime; nothing to pack",
+				strings.Join(roots, ", "))
+		}
+		return Manifest{}, fmt.Errorf("resolved 0 packages for runtime archive")
 	}
 	logPack(opts, "[solver] resolved %d packages to download", len(plan.InstallOrder))
 
@@ -511,7 +450,7 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 		FormatVersion:    FormatVersion,
 		CreatedAt:        time.Now().UTC(),
 		Kind:             opts.Kind,
-		Mode:             opts.Mode,
+		Mode:             config.ModeIsolated,
 		Distro:           opts.Distro,
 		Arch:             "amd64",
 		AgainstHostGlibc: hostGlibc,
@@ -519,25 +458,19 @@ func Pack(ctx context.Context, opts PackOptions) (Manifest, error) {
 		Roots:            manifestRoots,
 	}
 
-	// Verify GLIBC ELF compatibility of downloaded .debs and detect provided GLIBC for isolated bundles.
+	// Verify GLIBC ELF compatibility of downloaded .debs and detect provided GLIBC.
 	logPack(opts, "[bundle] inspecting %d packages and writing %s...", len(toDownload), opts.OutputPath)
 	debPaths := make(map[string]string, len(toDownload))
 	for _, e := range toDownload {
 		key := e.Meta.Package + "=" + e.Meta.Version
 		localPath := downloaded[key]
-		if hostGlibc != "" || opts.Mode == config.ModeIsolated {
-			if inspected, iErr := deb.InspectFile(localPath); iErr == nil {
-				if hostGlibc != "" && inspected.MaxGlibc != "" && deb.CompareGlibcTags(inspected.MaxGlibc, hostGlibc) > 0 {
-					if opts.Kind == KindRuntimeDelta {
-						return Manifest{}, fmt.Errorf("package %s requires %s > base runtime %s; rebuild a full runtime instead:\n  apt-local runtime pack --distro %s %s",
-							e.Meta.Package, inspected.MaxGlibc, hostGlibc, opts.Distro, strings.Join(roots, " "))
-					}
-					return Manifest{}, fmt.Errorf("package %s requires %s > target %s (re-run with --mode isolated)",
-						e.Meta.Package, inspected.MaxGlibc, hostGlibc)
-				}
-				if inspected.ProvidedGlibc != "" && deb.CompareGlibcTags(inspected.ProvidedGlibc, manifest.ProvidedGlibc) > 0 {
-					manifest.ProvidedGlibc = inspected.ProvidedGlibc
-				}
+		if inspected, iErr := deb.InspectFile(localPath); iErr == nil {
+			if hostGlibc != "" && inspected.MaxGlibc != "" && deb.CompareGlibcTags(inspected.MaxGlibc, hostGlibc) > 0 {
+				return Manifest{}, fmt.Errorf("package %s requires %s > base runtime %s; rebuild a full runtime instead:\n  apt-local runtime pack --distro %s %s",
+					e.Meta.Package, inspected.MaxGlibc, hostGlibc, opts.Distro, strings.Join(roots, " "))
+			}
+			if inspected.ProvidedGlibc != "" && deb.CompareGlibcTags(inspected.ProvidedGlibc, manifest.ProvidedGlibc) > 0 {
+				manifest.ProvidedGlibc = inspected.ProvidedGlibc
 			}
 		}
 
@@ -590,12 +523,12 @@ func mergeUniqueStrings(lists ...[]string) []string {
 	return out
 }
 
-func selectCommonRuntimeRoots(availablePkgs map[string]bool, dst map[string]bool, includeDesktop bool) {
+func selectCommonRuntimeRoots(availablePkgs map[string]bool, dst map[string]bool) {
 	cfg, err := ParseRuntimePackageList(runtimeconfig.DefaultRuntimeList)
 	if err != nil {
 		return
 	}
-	for _, pkgName := range cfg.SelectPackages(availablePkgs, includeDesktop, false) {
+	for _, pkgName := range cfg.SelectPackages(availablePkgs, false) {
 		dst[pkgName] = true
 	}
 }

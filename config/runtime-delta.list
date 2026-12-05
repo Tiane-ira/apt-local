@@ -7,7 +7,6 @@
 #
 # 语法说明：
 #   - 每行一个包名，支持 # 注释，互斥/ABI 过渡包组用 | 分隔（如 python3|python3-minimal）
-#   - 可选 [desktop] 分段：仅在非 minimal 模式（默认 common 模式）时生效
 #   - 可选 [expose_shims] 分段：声明在导入时使用 --expose-manifest-shims 推荐暴露到宿主机 PATH 的命令名
 #
 # 示例：

@@ -127,8 +127,13 @@ func rewriteDesktopEntry(content, selfExe string, layout config.EnvLayout, iconF
 		}
 		if strings.HasPrefix(trimmed, "Exec=") {
 			orig := strings.TrimPrefix(trimmed, "Exec=")
-			out.WriteString(fmt.Sprintf("Exec=%s run --env %s --gui -- %s\n",
-				quoteDesktopArg(selfExe), quoteDesktopArg(layout.Config.Name), orig))
+			if layout.Config.Name == config.RuntimeEnvName || layout.Config.Mode == config.ModeIsolated {
+				out.WriteString(fmt.Sprintf("Exec=%s run --runtime --gui -- %s\n",
+					quoteDesktopArg(selfExe), orig))
+			} else {
+				out.WriteString(fmt.Sprintf("Exec=%s run --gui -- %s\n",
+					quoteDesktopArg(selfExe), orig))
+			}
 			continue
 		}
 		if strings.HasPrefix(trimmed, "Icon=") {

@@ -10,15 +10,11 @@ import (
 // UserNSBackend is only supported on Linux.
 type UserNSBackend struct {
 	UseKernelOverlay bool
-	FuseOverlayBin   string
 }
 
 func (u *UserNSBackend) Name() string {
 	if u.UseKernelOverlay {
 		return "userns+overlayfs"
-	}
-	if u.FuseOverlayBin != "" {
-		return "userns+fuse-overlayfs"
 	}
 	return "userns+bind-merge"
 }

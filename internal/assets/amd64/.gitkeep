@@ -1,4 +1,0 @@
-# Place zstd-compressed static linux/amd64 binaries here for release builds:
-#   proot.zst
-#   fuse-overlayfs.zst
-# See scripts/fetch-static-tools.sh

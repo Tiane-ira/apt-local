@@ -46,6 +46,11 @@ func RunScript(ctx context.Context, backend aptruntime.Backend, layout config.En
 	}
 
 	guestScriptHostPath := filepath.Join(guestInfoDir, pkgName+"."+phase)
+	if len(scriptBytes) == 0 && layout.InfoDir != "" {
+		if data, err := os.ReadFile(filepath.Join(layout.InfoDir, pkgName+"."+phase)); err == nil && len(data) > 0 {
+			scriptBytes = data
+		}
+	}
 	if len(scriptBytes) > 0 {
 		if err := os.WriteFile(guestScriptHostPath, scriptBytes, 0o755); err != nil {
 			return fmt.Errorf("write %s.%s: %w", pkgName, phase, err)
@@ -91,17 +96,19 @@ func RunScript(ctx context.Context, backend aptruntime.Backend, layout config.En
 		"DPKG_MAINTSCRIPT_PACKAGE=" + pkgName,
 		"DPKG_MAINTSCRIPT_NAME=" + phase,
 		"DPKG_MAINTSCRIPT_ARCH=" + layout.Config.Arch,
+		"APT_LOCAL_MODE=" + layout.Config.Mode,
 		"APT_LOCAL_LOG_DIR=/var/log",
 		"PATH=" + MaintShimsGuestDir + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 	}
 
 	aptruntime.Debugf("maintainer script %s.%s args=%v backend=%s", pkgName, phase, args, backend.Name())
 	code, err := backend.Exec(ctx, aptruntime.ExecSpec{
-		Layout:  layout,
-		Command: guestScriptPath,
-		Args:    args,
-		Cwd:     "/",
-		EnvVars: envVars,
+		Layout:   layout,
+		Command:  guestScriptPath,
+		Args:     args,
+		Cwd:      "/",
+		EnvVars:  envVars,
+		FakeRoot: true,
 	})
 	if err != nil {
 		return fmt.Errorf("exec %s.%s: %w", pkgName, phase, err)
@@ -121,9 +128,10 @@ func RunPostInstallTriggers(ctx context.Context, backend aptruntime.Backend, lay
 	if layout.Config.Mode == config.ModeIsolated {
 		if _, err := os.Stat(filepath.Join(layout.RootFS, "sbin", "ldconfig")); err == nil {
 			_, _ = backend.Exec(ctx, aptruntime.ExecSpec{
-				Layout:  layout,
-				Command: "/sbin/ldconfig",
-				Cwd:     "/",
+				Layout:   layout,
+				Command:  "/sbin/ldconfig",
+				Cwd:      "/",
+				FakeRoot: true,
 			})
 		}
 	}
@@ -131,10 +139,11 @@ func RunPostInstallTriggers(ctx context.Context, backend aptruntime.Backend, lay
 	if _, err := os.Stat(filepath.Join(layout.RootFS, "usr", "share", "glib-2.0", "schemas")); err == nil {
 		if _, err := os.Stat(filepath.Join(layout.RootFS, "usr", "bin", "glib-compile-schemas")); err == nil {
 			_, _ = backend.Exec(ctx, aptruntime.ExecSpec{
-				Layout:  layout,
-				Command: "/usr/bin/glib-compile-schemas",
-				Args:    []string{"/usr/share/glib-2.0/schemas"},
-				Cwd:     "/",
+				Layout:   layout,
+				Command:  "/usr/bin/glib-compile-schemas",
+				Args:     []string{"/usr/share/glib-2.0/schemas"},
+				Cwd:      "/",
+				FakeRoot: true,
 			})
 		}
 	}

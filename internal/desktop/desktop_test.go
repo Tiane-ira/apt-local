@@ -20,9 +20,9 @@ func TestExportAndRemoveDesktopEntry(t *testing.T) {
 		DataDir:   filepath.Join(tmp, "data"),
 		StateDir:  filepath.Join(tmp, "state"),
 	})
-	layout, err := mgr.Create("gui", config.ModeIsolated, "bookworm", config.BackendAuto)
+	layout, err := mgr.EnsureRuntime("bookworm", config.BackendAuto)
 	if err != nil {
-		t.Fatalf("Create env: %v", err)
+		t.Fatalf("EnsureRuntime: %v", err)
 	}
 
 	desktopSrc := filepath.Join(layout.RootFS, "usr", "share", "applications", "demo.desktop")
@@ -52,10 +52,10 @@ func TestExportAndRemoveDesktopEntry(t *testing.T) {
 	if strings.Contains(txt, "TryExec=") {
 		t.Fatalf("TryExec should be stripped, got:\n%s", txt)
 	}
-	if !strings.Contains(txt, "Exec=/usr/local/bin/apt-local run --env gui --gui -- /usr/bin/demo %U") {
+	if !strings.Contains(txt, "Exec=/usr/local/bin/apt-local run --runtime --gui -- /usr/bin/demo %U") {
 		t.Fatalf("unexpected rewritten Exec line:\n%s", txt)
 	}
-	if !strings.Contains(txt, "Icon="+filepath.Join(hostXDG, "icons", "apt-local", "gui", "demo.png")) {
+	if !strings.Contains(txt, "Icon="+filepath.Join(hostXDG, "icons", "apt-local", "runtime", "demo.png")) {
 		t.Fatalf("expected rewritten Icon path, got:\n%s", txt)
 	}
 

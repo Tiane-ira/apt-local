@@ -74,6 +74,7 @@ type Options struct {
 	LockedPkgs           map[string]bool // Core packages in HostPkgs/UserPkgs that must not be upgraded.
 	SkipInstalledRoots   bool            // Skip root packages already installed in UserPkgs/HostPkgs.
 	SkipSameVersionRoots bool            // Skip root packages already installed at the exact same version.
+	PreferPoolOverUser   bool            // Prefer Pool candidates over existing UserPkgs so archive imports overwrite same/older packages.
 	CheckHostConflicts   bool            // Also check Conflicts/Breaks against HostPkgs (e.g. runtime-delta).
 }
 
@@ -228,40 +229,52 @@ func Resolve(roots []string, opts Options) Plan {
 				continue
 			}
 
-			// Check if any alternative is already installed in user env or host baseline.
-			for _, alt := range clause {
-				if src, ok := checkInstalled(alt); ok {
-					if src == "host" {
-						hostUsed[alt.Name] = true
-					} else {
-						userUsed[alt.Name] = true
+			tryPool := func() (Candidate, string, bool) {
+				var lockErr string
+				for _, alt := range clause {
+					if cand, ok := findCandidate(alt); ok {
+						if instVer, locked := lockedInstalledVersion(cand.Meta.Package); locked {
+							if lockErr == "" {
+								lockErr = fmt.Sprintf("locked core package %s (%s) cannot be upgraded to %s (required by %s)",
+									cand.Meta.Package, instVer, cand.Meta.Version, name)
+							}
+							continue
+						}
+						return cand, "", true
 					}
-					satisfied = true
-					break
 				}
-			}
-			if satisfied {
-				continue
+				return Candidate{}, lockErr, false
 			}
 
-			// Otherwise pick the first matching non-locked candidate from the available pool.
+			tryInstalled := func() bool {
+				for _, alt := range clause {
+					if src, ok := checkInstalled(alt); ok {
+						if src == "host" {
+							hostUsed[alt.Name] = true
+						} else {
+							userUsed[alt.Name] = true
+						}
+						return true
+					}
+				}
+				return false
+			}
+
 			var chosen Candidate
 			var found bool
 			var lockErr string
-			for _, alt := range clause {
-				if cand, ok := findCandidate(alt); ok {
-					if instVer, locked := lockedInstalledVersion(cand.Meta.Package); locked {
-						if lockErr == "" {
-							lockErr = fmt.Sprintf("locked core package %s (%s) cannot be upgraded to %s (required by %s)",
-								cand.Meta.Package, instVer, cand.Meta.Version, name)
-						}
-						continue
-					}
-					chosen = cand
-					found = true
-					break
+			if opts.PreferPoolOverUser {
+				chosen, lockErr, found = tryPool()
+				if !found && lockErr == "" && tryInstalled() {
+					continue
 				}
+			} else {
+				if tryInstalled() {
+					continue
+				}
+				chosen, lockErr, found = tryPool()
 			}
+
 			if !found {
 				if lockErr != "" {
 					plan.Conflicts = append(plan.Conflicts, ConflictError{
@@ -308,6 +321,10 @@ func Resolve(roots []string, opts Options) Plan {
 				userUsed[rootName] = true
 				continue
 			}
+			if h, ok := opts.HostPkgs[rootName]; ok && h.Meta.Version == cands[0].Meta.Version {
+				hostUsed[rootName] = true
+				continue
+			}
 		}
 		resolvePkg(cands[0])
 	}
@@ -318,7 +335,7 @@ func Resolve(roots []string, opts Options) Plan {
 		checkConflictClauses(c.Meta.Package, c.Meta.Breaks, "Breaks", selected, opts.UserPkgs, opts.HostPkgs, opts.CheckHostConflicts, opts.LockedPkgs, &plan)
 	}
 	// Check reverse Conflicts/Breaks from existing packages against newly selected/upgraded packages,
-	// and verify upgrades do not break locked core packages' dependencies.
+	// and verify upgrades do not break existing or locked core packages' dependencies.
 	checkReverseInstalled := func(pkgs map[string]db.InstalledPackage, label string) {
 		for pkgName, inst := range pkgs {
 			if _, upgraded := selected[pkgName]; upgraded {
@@ -326,8 +343,8 @@ func Resolve(roots []string, opts Options) Plan {
 			}
 			checkInstalledConflictClauses(pkgName, inst.Meta.Conflicts, "Conflicts", label, selected, opts.LockedPkgs[pkgName], &plan)
 			checkInstalledConflictClauses(pkgName, inst.Meta.Breaks, "Breaks", label, selected, opts.LockedPkgs[pkgName], &plan)
-			if opts.LockedPkgs[pkgName] {
-				checkLockedDependsAgainstUpgrades(pkgName, inst.Meta, selected, &plan)
+			if opts.LockedPkgs[pkgName] || (opts.PreferPoolOverUser && label == "installed") {
+				checkInstalledDependsAgainstUpgrades(pkgName, inst.Meta, selected, opts.UserPkgs, opts.LockedPkgs[pkgName], &plan)
 			}
 		}
 	}
@@ -396,7 +413,7 @@ func checkInstalledConflictClauses(instPkg string, clauses []deb.DepClause, kind
 	}
 }
 
-func checkLockedDependsAgainstUpgrades(lockedPkg string, meta deb.PackageMeta, selected map[string]Candidate, plan *Plan) {
+func checkInstalledDependsAgainstUpgrades(instPkg string, meta deb.PackageMeta, selected map[string]Candidate, userPkgs map[string]db.InstalledPackage, isLocked bool, plan *Plan) {
 	allClauses := make([]deb.DepClause, 0, len(meta.PreDepends)+len(meta.Depends))
 	allClauses = append(allClauses, meta.PreDepends...)
 	allClauses = append(allClauses, meta.Depends...)
@@ -410,12 +427,19 @@ func checkLockedDependsAgainstUpgrades(lockedPkg string, meta deb.PackageMeta, s
 					satisfied = true
 					break
 				}
+			} else if usr, ok := userPkgs[alt.Name]; ok && Satisfies(usr.Meta.Version, alt.Op, alt.Version) {
+				satisfied = true
+				break
 			}
 		}
 		if mentionsSelected && !satisfied {
+			prefix := "installed package"
+			if isLocked {
+				prefix = "locked core package"
+			}
 			plan.Conflicts = append(plan.Conflicts, ConflictError{
-				Reason:           fmt.Sprintf("upgraded package breaks locked core package %s dependency", lockedPkg),
-				NeedsFullRebuild: true,
+				Reason:           fmt.Sprintf("upgraded package breaks %s %s dependency (%s)", prefix, instPkg, MissingDep{RequiredBy: instPkg, Clause: clause}.String()),
+				NeedsFullRebuild: isLocked,
 			})
 		}
 	}

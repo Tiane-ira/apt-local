@@ -35,7 +35,7 @@ func DBusUnixSocketPath(addr string) string {
 	return ""
 }
 
-// GUIEnvVars collects display, audio, and session bus environment variables from the host.
+// GUIEnvVars collects display, audio, input-method, locale, and session bus environment variables from the host.
 func GUIEnvVars() []string {
 	keys := []string{
 		"DISPLAY",
@@ -44,9 +44,24 @@ func GUIEnvVars() []string {
 		"DBUS_SESSION_BUS_ADDRESS",
 		"XAUTHORITY",
 		"XDG_SESSION_TYPE",
+		"XDG_CURRENT_DESKTOP",
+		"XDG_SESSION_DESKTOP",
+		"XDG_CONFIG_HOME",
+		"XDG_DATA_HOME",
 		"QT_QPA_PLATFORM",
 		"GDK_BACKEND",
 		"PULSE_SERVER",
+		"GTK_IM_MODULE",
+		"QT_IM_MODULE",
+		"QT4_IM_MODULE",
+		"XMODIFIERS",
+		"CLUTTER_IM_MODULE",
+		"SDL_IM_MODULE",
+		"GLFW_IM_MODULE",
+		"ECORE_IMF_MODULE",
+		"LANG",
+		"LC_ALL",
+		"LC_CTYPE",
 	}
 	var out []string
 	for _, k := range keys {
@@ -63,7 +78,7 @@ func HasDisplaySession() bool {
 }
 
 func isRootFakedBackend(backendName string) bool {
-	return backendName == "proot" || strings.HasPrefix(backendName, "userns")
+	return strings.HasPrefix(backendName, "userns")
 }
 
 func isKnownChromiumBasename(command string) bool {
@@ -78,7 +93,7 @@ func isKnownChromiumBasename(command string) bool {
 }
 
 // AdjustGUIArgs appends --no-sandbox for known Chromium/Electron apps when running under
-// backends where geteuid() == 0 (userns/proot) or when APT_LOCAL_GUI_NO_SANDBOX=1.
+// userns (where geteuid() == 0) or when APT_LOCAL_GUI_NO_SANDBOX=1.
 func AdjustGUIArgs(command string, args []string, backendName string) []string {
 	return AdjustGUIArgsWithLayout(config.EnvLayout{}, command, args, backendName)
 }
@@ -397,4 +412,222 @@ func xmlEscapeText(s string) string {
 		"'", "&apos;",
 	)
 	return r.Replace(s)
+}
+
+func appendIMEnv(layout config.EnvLayout, extraEnv []string) []string {
+	getEnv := func(key string) string {
+		prefix := key + "="
+		for i := len(extraEnv) - 1; i >= 0; i-- {
+			if strings.HasPrefix(extraEnv[i], prefix) {
+				return strings.TrimPrefix(extraEnv[i], prefix)
+			}
+		}
+		return os.Getenv(key)
+	}
+	gtkModules := readAvailableGTK3IMModules(layout)
+	qtHasFcitx := hasQtIMPlugin(layout, "fcitx")
+	qtHasIBus := hasQtIMPlugin(layout, "ibus")
+	runningIM := detectRunningUserIMProcess()
+	resolved := resolveIMEnv(layout, getEnv, runningIM, gtkModules, qtHasFcitx, qtHasIBus)
+	return append(extraEnv, resolved...)
+}
+
+func resolveIMEnv(layout config.EnvLayout, getEnv func(string) string, runningIM string, gtkModules map[string]bool, qtHasFcitx, qtHasIBus bool) []string {
+	effectiveIM := runningIM
+	if effectiveIM == "" {
+		effectiveIM = inferIMFromEnv(getEnv)
+	}
+	if effectiveIM == "" && getEnv("GTK_IM_MODULE") == "" {
+		return nil
+	}
+
+	var out []string
+	curGTK := getEnv("GTK_IM_MODULE")
+	if curGTK == "" {
+		isPureWayland := strings.EqualFold(getEnv("XDG_SESSION_TYPE"), "wayland") &&
+			getEnv("WAYLAND_DISPLAY") != "" &&
+			!strings.EqualFold(getEnv("GDK_BACKEND"), "x11")
+		var picked string
+		switch effectiveIM {
+		case "fcitx5", "fcitx":
+			switch {
+			case gtkModules["fcitx"]:
+				picked = "fcitx"
+			case gtkModules["fcitx5"]:
+				picked = "fcitx5"
+			case gtkModules["ibus"] && runningIM == "fcitx5":
+				picked = "ibus"
+			case gtkModules["xim"]:
+				picked = "xim"
+			case len(gtkModules) == 0:
+				picked = "fcitx"
+			}
+		case "ibus":
+			if !isPureWayland {
+				switch {
+				case gtkModules["ibus"]:
+					picked = "ibus"
+				case gtkModules["xim"]:
+					picked = "xim"
+				case len(gtkModules) == 0:
+					picked = "ibus"
+				}
+			}
+		}
+		if picked != "" {
+			out = append(out, "GTK_IM_MODULE="+picked)
+		}
+	} else if len(gtkModules) > 0 && !hasMatchingGTKIMModule(curGTK, gtkModules) {
+		updated := curGTK
+		if strings.Contains(curGTK, "fcitx5") && gtkModules["fcitx"] {
+			updated += ":fcitx"
+		} else if gtkModules["xim"] {
+			updated += ":xim"
+		}
+		if updated != curGTK {
+			out = append(out, "GTK_IM_MODULE="+updated)
+		}
+	}
+
+	if getEnv("XMODIFIERS") == "" {
+		switch effectiveIM {
+		case "fcitx5", "fcitx":
+			out = append(out, "XMODIFIERS=@im=fcitx")
+		case "ibus":
+			out = append(out, "XMODIFIERS=@im=ibus")
+		}
+	}
+
+	curQT := getEnv("QT_IM_MODULE")
+	if curQT == "" {
+		switch effectiveIM {
+		case "fcitx5", "fcitx":
+			if qtHasFcitx || !qtHasIBus || runningIM != "fcitx5" {
+				out = append(out, "QT_IM_MODULE=fcitx")
+			} else {
+				out = append(out, "QT_IM_MODULE=ibus")
+			}
+		case "ibus":
+			out = append(out, "QT_IM_MODULE=ibus")
+		}
+	} else if layout.Config.Mode == config.ModeIsolated &&
+		(curQT == "fcitx" || curQT == "fcitx5") &&
+		!qtHasFcitx && qtHasIBus && runningIM == "fcitx5" {
+		out = append(out, "QT_IM_MODULE=ibus")
+	}
+
+	return out
+}
+
+func inferIMFromEnv(getEnv func(string) string) string {
+	xmod := strings.ToLower(getEnv("XMODIFIERS"))
+	switch {
+	case strings.Contains(xmod, "@im=fcitx"):
+		return "fcitx"
+	case strings.Contains(xmod, "@im=ibus"):
+		return "ibus"
+	}
+	for _, k := range []string{"GTK_IM_MODULE", "QT_IM_MODULE"} {
+		v := strings.ToLower(getEnv(k))
+		switch {
+		case strings.Contains(v, "fcitx5"):
+			return "fcitx5"
+		case strings.Contains(v, "fcitx"):
+			return "fcitx"
+		case strings.Contains(v, "ibus"):
+			return "ibus"
+		}
+	}
+	return ""
+}
+
+func hasMatchingGTKIMModule(spec string, available map[string]bool) bool {
+	for _, tok := range strings.Split(spec, ":") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if tok == "wayland" || tok == "gtk-im-context-simple" || tok == "none" || available[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+func readAvailableGTK3IMModules(layout config.EnvLayout) map[string]bool {
+	var cacheFiles []string
+	if envCache := os.Getenv("GTK_IM_MODULE_FILE"); envCache != "" {
+		cacheFiles = append(cacheFiles, envCache)
+	}
+	if layout.RootFS != "" {
+		for _, pat := range []string{
+			filepath.Join(layout.RootFS, "usr", "lib", "x86_64-linux-gnu", "gtk-3.0", "*", "immodules.cache"),
+			filepath.Join(layout.RootFS, "usr", "lib", "gtk-3.0", "*", "immodules.cache"),
+		} {
+			if matches, err := filepath.Glob(pat); err == nil {
+				cacheFiles = append(cacheFiles, matches...)
+			}
+		}
+	}
+	if layout.Config.Mode != config.ModeIsolated {
+		for _, pat := range []string{
+			"/usr/lib/x86_64-linux-gnu/gtk-3.0/*/immodules.cache",
+			"/usr/lib/gtk-3.0/*/immodules.cache",
+		} {
+			if matches, err := filepath.Glob(pat); err == nil {
+				cacheFiles = append(cacheFiles, matches...)
+			}
+		}
+	}
+	out := make(map[string]bool)
+	for _, p := range cacheFiles {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		parseGTKIMModulesCache(string(data), out)
+	}
+	return out
+}
+
+func parseGTKIMModulesCache(content string, out map[string]bool) {
+	scanner := bufio.NewScanner(strings.NewReader(content))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") || !strings.HasPrefix(line, "\"") {
+			continue
+		}
+		rest := line[1:]
+		end := strings.IndexByte(rest, '"')
+		if end <= 0 {
+			continue
+		}
+		id := rest[:end]
+		if strings.HasPrefix(id, "/") {
+			continue
+		}
+		out[id] = true
+	}
+}
+
+func hasQtIMPlugin(layout config.EnvLayout, nameSubstr string) bool {
+	var patterns []string
+	if layout.RootFS != "" {
+		patterns = append(patterns,
+			filepath.Join(layout.RootFS, "usr", "lib", "x86_64-linux-gnu", "qt*", "plugins", "platforminputcontexts", "*"+nameSubstr+"*"),
+			filepath.Join(layout.RootFS, "usr", "lib", "qt*", "plugins", "platforminputcontexts", "*"+nameSubstr+"*"),
+		)
+	}
+	if layout.Config.Mode != config.ModeIsolated {
+		patterns = append(patterns,
+			"/usr/lib/x86_64-linux-gnu/qt*/plugins/platforminputcontexts/*"+nameSubstr+"*",
+			"/usr/lib/qt*/plugins/platforminputcontexts/*"+nameSubstr+"*",
+		)
+	}
+	for _, pat := range patterns {
+		if matches, err := filepath.Glob(pat); err == nil && len(matches) > 0 {
+			return true
+		}
+	}
+	return false
 }

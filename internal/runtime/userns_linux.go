@@ -10,8 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/apt-local/apt-local/internal/config"
 )
@@ -21,22 +24,17 @@ const internalSpecEnv = "_APT_LOCAL_INTERNAL_SPEC"
 // UserNSBackend executes commands inside an unprivileged Linux user+mount namespace.
 type UserNSBackend struct {
 	UseKernelOverlay bool
-	FuseOverlayBin   string
 }
 
 func (u *UserNSBackend) Name() string {
 	if u.UseKernelOverlay {
 		return "userns+overlayfs"
 	}
-	if u.FuseOverlayBin != "" {
-		return "userns+fuse-overlayfs"
-	}
 	return "userns+bind-merge"
 }
 
 func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	spec.UseKernelOvl = u.UseKernelOverlay
-	spec.FuseOverlayBin = u.FuseOverlayBin
 	if spec.Cwd == "" {
 		if cwd, err := os.Getwd(); err == nil {
 			spec.Cwd = cwd
@@ -49,6 +47,7 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	if spec.GUIPassthrough {
 		extraEnv = append(GUIEnvVars(), extraEnv...)
 		extraEnv = appendFontconfigEnv(spec.Layout, extraEnv, "/run", false)
+		extraEnv = appendIMEnv(spec.Layout, extraEnv)
 	}
 	spec.Args = AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, u.Name())
 
@@ -67,17 +66,35 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Env = append(BuildChildEnv(spec.Layout, extraEnv), internalSpecEnv+"="+string(payload))
-	Debugf("userns (%s) exec cmd=%q args=%v env=%s mode=%s", u.Name(), spec.Command, spec.Args, spec.Layout.Config.Name, spec.Layout.Config.Mode)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
+	Debugf("userns (%s) exec cmd=%q args=%v env=%s mode=%s fake_root=%v", u.Name(), spec.Command, spec.Args, spec.Layout.Config.Name, spec.Layout.Config.Mode, spec.FakeRoot)
+
+	hostUID := os.Getuid()
+	hostGID := os.Getgid()
+	containerUID := hostUID
+	containerGID := hostGID
+	if spec.FakeRoot {
+		containerUID = 0
+		containerGID = 0
+	}
+	sysProcAttr := &syscall.SysProcAttr{
 		Cloneflags: syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
 		UidMappings: []syscall.SysProcIDMap{
-			{ContainerID: 0, HostID: os.Getuid(), Size: 1},
+			{ContainerID: containerUID, HostID: hostUID, Size: 1},
 		},
 		GidMappings: []syscall.SysProcIDMap{
-			{ContainerID: 0, HostID: os.Getgid(), Size: 1},
+			{ContainerID: containerGID, HostID: hostGID, Size: 1},
 		},
 		GidMappingsEnableSetgroups: false,
 	}
+	if containerUID != 0 {
+		sysProcAttr.AmbientCaps = []uintptr{
+			unix.CAP_SYS_ADMIN,
+			unix.CAP_SYS_CHROOT,
+			unix.CAP_DAC_OVERRIDE,
+			unix.CAP_DAC_READ_SEARCH,
+		}
+	}
+	cmd.SysProcAttr = sysProcAttr
 
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -91,6 +108,7 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 // RunInternalExec runs inside the child UserNS+MountNS process, constructs the virtual rootfs,
 // pivots root, and execs the target binary.
 func RunInternalExec() error {
+	goruntime.LockOSThread()
 	raw := os.Getenv(internalSpecEnv)
 	if raw == "" {
 		return fmt.Errorf("missing %s", internalSpecEnv)
@@ -119,7 +137,7 @@ func RunInternalExec() error {
 			return err
 		}
 	} else {
-		if err := setupHostAwareRoot(stage, spec.Layout, spec.UseKernelOvl, spec.FuseOverlayBin); err != nil {
+		if err := setupHostAwareRoot(stage, spec.Layout, spec.UseKernelOvl); err != nil {
 			return err
 		}
 	}
@@ -155,8 +173,19 @@ func RunInternalExec() error {
 		return fmt.Errorf("command %q not found in virtual root: %w", target, err)
 	}
 
+	if !spec.FakeRoot && os.Geteuid() != 0 {
+		dropAllCapabilities()
+	}
+
 	argv := append([]string{target}, spec.Args...)
 	return syscall.Exec(resolved, argv, os.Environ())
+}
+
+func dropAllCapabilities() {
+	_ = unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	_ = unix.Capset(&hdr, &data[0])
 }
 
 func setupIsolatedRoot(stage, rootfs string) error {
@@ -166,7 +195,7 @@ func setupIsolatedRoot(stage, rootfs string) error {
 	return nil
 }
 
-func setupHostAwareRoot(stage string, layout config.EnvLayout, useKernelOvl bool, fuseOverlayBin string) error {
+func setupHostAwareRoot(stage string, layout config.EnvLayout, useKernelOvl bool) error {
 	topDirs := []string{"usr", "lib", "lib64", "lib32", "libx32", "bin", "sbin", "etc", "opt", "var"}
 	for _, name := range topDirs {
 		hostPath := "/" + name
@@ -199,7 +228,7 @@ func setupHostAwareRoot(stage string, layout config.EnvLayout, useKernelOvl bool
 			continue
 		}
 
-		if useKernelOvl || fuseOverlayBin != "" {
+		if useKernelOvl {
 			if err := os.MkdirAll(userPath, 0o755); err != nil {
 				return fmt.Errorf("mkdir user upper %s: %w", userPath, err)
 			}
@@ -207,24 +236,12 @@ func setupHostAwareRoot(stage string, layout config.EnvLayout, useKernelOvl bool
 			if err := os.MkdirAll(workDir, 0o755); err != nil {
 				return fmt.Errorf("mkdir ovl work %s: %w", workDir, err)
 			}
-			opts := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", hostPath, userPath, workDir)
-			if useKernelOvl {
-				if tryKernelOverlay(hostPath, userPath, stagePath, workDir) {
-					continue
-				}
-				Debugf("userns overlayfs failed for /%s, trying fallback", name)
+			if tryKernelOverlay(hostPath, userPath, stagePath, workDir) {
+				continue
 			}
-			if fuseOverlayBin != "" {
-				fCmd := exec.Command(fuseOverlayBin, "-o", opts, stagePath)
-				if err := fCmd.Run(); err == nil {
-					continue
-				}
-				Debugf("userns fuse-overlayfs failed for /%s, trying fallback", name)
-			}
-			if useKernelOvl {
-				if err := setupSubdirOverlay(hostPath, userPath, stagePath, layout.WorkDir, name); err == nil {
-					continue
-				}
+			Debugf("userns overlayfs failed for /%s, trying subdir overlay", name)
+			if err := setupSubdirOverlay(hostPath, userPath, stagePath, layout.WorkDir, name); err == nil {
+				continue
 			}
 		}
 

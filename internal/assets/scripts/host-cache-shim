@@ -1,0 +1,48 @@
+#!/bin/sh
+# Rootless shim for desktop/MIME/icon cache tools (update-mime-database,
+# update-desktop-database, gtk-update-icon-cache, update-icon-caches) during
+# dpkg maintainer scripts. In host-aware mode, host-owned directories under
+# /usr, /etc, and /var are skipped cleanly to avoid EACCES/EROFS errors.
+
+prog=$(basename "$0")
+real_bin=""
+for cand in "/usr/bin/$prog" "/usr/sbin/$prog" "/bin/$prog" "/sbin/$prog"; do
+  if [ -x "$cand" ]; then
+    real_bin="$cand"
+    break
+  fi
+done
+
+if [ "${APT_LOCAL_MODE:-}" = "isolated" ]; then
+  if [ -n "$real_bin" ]; then
+    exec "$real_bin" "$@"
+  fi
+  exit 0
+fi
+
+has_dir=0
+for arg in "$@"; do
+  case "$arg" in
+    -*)
+      continue
+      ;;
+    /usr/*|/usr|/etc/*|/etc|/var/*|/var)
+      exit 0
+      ;;
+    *)
+      has_dir=1
+      if [ ! -w "$arg" ]; then
+        exit 0
+      fi
+      ;;
+  esac
+done
+
+if [ "$has_dir" -eq 0 ]; then
+  exit 0
+fi
+
+if [ -n "$real_bin" ]; then
+  exec "$real_bin" "$@"
+fi
+exit 0

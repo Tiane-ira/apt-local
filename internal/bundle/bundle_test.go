@@ -16,7 +16,6 @@ import (
 	"testing"
 
 	"github.com/apt-local/apt-local/internal/config"
-	"github.com/apt-local/apt-local/internal/db"
 	"github.com/apt-local/apt-local/internal/deb"
 	"github.com/apt-local/apt-local/internal/repo"
 )
@@ -50,102 +49,10 @@ func buildTestDeb(t *testing.T, pkg, ver, dep string) []byte {
 	return raw
 }
 
-func TestPackInspectExtractDeltaBundle(t *testing.T) {
-	libDeb := buildTestDeb(t, "libfoo1", "1.2-1", "libc6 (>= 2.31)")
-	appDeb := buildTestDeb(t, "myapp", "3.0-1", "libfoo1 (>= 1.0)")
-
-	sumHex := func(b []byte) string {
-		s := sha256.Sum256(b)
-		return hex.EncodeToString(s[:])
-	}
-
-	packagesTxt := fmt.Sprintf(
-		"Package: libfoo1\nVersion: 1.2-1\nArchitecture: amd64\nDepends: libc6 (>= 2.31)\nFilename: pool/libfoo1_1.2-1_amd64.deb\nSize: %d\nSHA256: %s\n\n"+
-			"Package: myapp\nVersion: 3.0-1\nArchitecture: amd64\nDepends: libfoo1 (>= 1.0)\nFilename: pool/myapp_3.0-1_amd64.deb\nSize: %d\nSHA256: %s\n\n",
-		len(libDeb), sumHex(libDeb), len(appDeb), sumHex(appDeb),
-	)
-	var gzBuf bytes.Buffer
-	gw := gzip.NewWriter(&gzBuf)
-	_, _ = gw.Write([]byte(packagesTxt))
-	_ = gw.Close()
-	gzBytes := gzBuf.Bytes()
-
-	relTxt := fmt.Sprintf("Suite: bookworm\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n", sumHex(gzBytes), len(gzBytes))
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/dists/bookworm/Release":
-			_, _ = w.Write([]byte(relTxt))
-		case "/dists/bookworm/main/binary-amd64/Packages.gz":
-			_, _ = w.Write(gzBytes)
-		case "/pool/libfoo1_1.2-1_amd64.deb":
-			_, _ = w.Write(libDeb)
-		case "/pool/myapp_3.0-1_amd64.deb":
-			_, _ = w.Write(appDeb)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	tmp := t.TempDir()
-	snapPath := filepath.Join(tmp, "host.snap")
-	snap := db.Snapshot{
-		Version:   1,
-		Arch:      "amd64",
-		HostGlibc: "GLIBC_2.36",
-		StatusRaw: "Package: libc6\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.36-9\n\n",
-	}
-	if err := db.WriteSnapshot(snapPath, snap); err != nil {
-		t.Fatalf("WriteSnapshot: %v", err)
-	}
-
-	bundlePath := filepath.Join(tmp, "myapp.bundle.tar.zst")
-	manifest, err := Pack(context.Background(), PackOptions{
-		Mode:         config.ModeHostAware,
-		Distro:       "bookworm",
-		Roots:        []string{"myapp"},
-		Sources:      []repo.Source{{URI: srv.URL, Suite: "bookworm", Components: []string{"main"}, Arch: "amd64", Trusted: true}},
-		ClientOpts:   repo.ClientOptions{AllowUnsigned: true},
-		SnapshotPath: snapPath,
-		CacheDir:     filepath.Join(tmp, "cache"),
-		OutputPath:   bundlePath,
-	})
-	if err != nil {
-		t.Fatalf("Pack: %v", err)
-	}
-	if len(manifest.Packages) != 2 || manifest.Packages[0].Package != "libfoo1" || manifest.Packages[1].Package != "myapp" {
-		t.Fatalf("unexpected manifest packages: %+v", manifest.Packages)
-	}
-
-	inspected, err := Inspect(bundlePath)
-	if err != nil {
-		t.Fatalf("Inspect: %v", err)
-	}
-	if inspected.AgainstHostGlibc != "GLIBC_2.36" || len(inspected.Packages) != 2 {
-		t.Fatalf("unexpected inspected manifest: %+v", inspected)
-	}
-
-	extractDir := filepath.Join(tmp, "extracted")
-	_, debPaths, err := Extract(bundlePath, extractDir)
-	if err != nil {
-		t.Fatalf("Extract: %v", err)
-	}
-	if len(debPaths) != 2 {
-		t.Fatalf("expected 2 extracted debs, got %v", debPaths)
-	}
-	for _, p := range debPaths {
-		if _, err := os.Stat(p); err != nil {
-			t.Fatalf("expected extracted deb %s: %v", p, err)
-		}
-	}
-}
-
-func TestPackRuntimeMinimalAndDeltaAgainstRuntimeSnapshot(t *testing.T) {
+func TestPackInspectExtractRuntimeArchive(t *testing.T) {
 	libcDeb := buildTestDeb(t, "libc6", "2.39-0ubuntu8", "")
 	bashDeb := buildTestDeb(t, "bash", "5.2-1", "libc6 (>= 2.38)")
 	extraDeb := buildTestDeb(t, "unrelated-heavy", "1.0-1", "")
-	appDeb := buildTestDeb(t, "modernapp", "1.0-1", "libc6 (>= 2.34)")
 
 	sumHex := func(b []byte) string {
 		s := sha256.Sum256(b)
@@ -155,12 +62,10 @@ func TestPackRuntimeMinimalAndDeltaAgainstRuntimeSnapshot(t *testing.T) {
 	packagesTxt := fmt.Sprintf(
 		"Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\nFilename: pool/libc6.deb\nSize: %d\nSHA256: %s\n\n"+
 			"Package: bash\nVersion: 5.2-1\nArchitecture: amd64\nDepends: libc6 (>= 2.38)\nFilename: pool/bash.deb\nSize: %d\nSHA256: %s\n\n"+
-			"Package: unrelated-heavy\nVersion: 1.0-1\nArchitecture: amd64\nEssential: yes\nFilename: pool/extra.deb\nSize: %d\nSHA256: %s\n\n"+
-			"Package: modernapp\nVersion: 1.0-1\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\nFilename: pool/modernapp.deb\nSize: %d\nSHA256: %s\n\n",
+			"Package: unrelated-heavy\nVersion: 1.0-1\nArchitecture: amd64\nEssential: yes\nFilename: pool/extra.deb\nSize: %d\nSHA256: %s\n\n",
 		len(libcDeb), sumHex(libcDeb),
 		len(bashDeb), sumHex(bashDeb),
 		len(extraDeb), sumHex(extraDeb),
-		len(appDeb), sumHex(appDeb),
 	)
 	var gzBuf bytes.Buffer
 	gw := gzip.NewWriter(&gzBuf)
@@ -181,8 +86,6 @@ func TestPackRuntimeMinimalAndDeltaAgainstRuntimeSnapshot(t *testing.T) {
 			_, _ = w.Write(bashDeb)
 		case "/pool/extra.deb":
 			_, _ = w.Write(extraDeb)
-		case "/pool/modernapp.deb":
-			_, _ = w.Write(appDeb)
 		default:
 			http.NotFound(w, r)
 		}
@@ -196,8 +99,7 @@ func TestPackRuntimeMinimalAndDeltaAgainstRuntimeSnapshot(t *testing.T) {
 	}
 	rtPath := filepath.Join(tmp, "noble.runtime.tar.zst")
 	rtManifest, err := Pack(context.Background(), PackOptions{
-		Kind:            "runtime",
-		Profile:         "minimal",
+		Kind:            KindRuntime,
 		Distro:          "noble",
 		DeltaConfigPath: emptyDelta,
 		Sources:         []repo.Source{{URI: srv.URL, Suite: "noble", Components: []string{"main"}, Arch: "amd64", Trusted: true}},
@@ -208,108 +110,91 @@ func TestPackRuntimeMinimalAndDeltaAgainstRuntimeSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Pack runtime: %v", err)
 	}
-	if rtManifest.Kind != "runtime" || rtManifest.Mode != config.ModeIsolated {
+	if rtManifest.Kind != KindRuntime || rtManifest.Mode != config.ModeIsolated {
 		t.Fatalf("unexpected runtime manifest: %+v", rtManifest)
 	}
-	// Minimal profile must exclude unrelated Essential packages and include libc6 + bash.
+	// Default config selects libc6 + bash and skips unrelated Essential packages.
 	if len(rtManifest.Packages) != 2 {
-		t.Fatalf("expected 2 minimal runtime packages, got %+v", rtManifest.Packages)
+		t.Fatalf("expected 2 runtime packages, got %+v", rtManifest.Packages)
 	}
 
-	// Delta pack an isolated app against a runtime snapshot must omit libc6 and only pack modernapp.
-	rtSnapPath := filepath.Join(tmp, "runtime.snap")
-	rtSnap := db.Snapshot{
-		Version:   1,
-		Arch:      "amd64",
-		HostGlibc: "GLIBC_2.39",
-		StatusRaw: "Package: libc6\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.39-0ubuntu8\n\n",
-	}
-	if err := db.WriteSnapshot(rtSnapPath, rtSnap); err != nil {
-		t.Fatalf("WriteSnapshot: %v", err)
-	}
-
-	appBundlePath := filepath.Join(tmp, "modernapp.bundle.tar.zst")
-	appManifest, err := Pack(context.Background(), PackOptions{
-		Mode:         config.ModeIsolated,
-		Distro:       "noble",
-		Roots:        []string{"modernapp"},
-		Sources:      []repo.Source{{URI: srv.URL, Suite: "noble", Components: []string{"main"}, Arch: "amd64", Trusted: true}},
-		ClientOpts:   repo.ClientOptions{AllowUnsigned: true},
-		SnapshotPath: rtSnapPath,
-		CacheDir:     filepath.Join(tmp, "cache"),
-		OutputPath:   appBundlePath,
-	})
+	inspected, err := Inspect(rtPath)
 	if err != nil {
-		t.Fatalf("Pack delta isolated app: %v", err)
+		t.Fatalf("Inspect: %v", err)
 	}
-	if len(appManifest.Packages) != 1 || appManifest.Packages[0].Package != "modernapp" {
-		t.Fatalf("expected only modernapp in delta isolated bundle, got %+v", appManifest.Packages)
+	if len(inspected.Packages) != 2 {
+		t.Fatalf("unexpected inspected manifest: %+v", inspected)
+	}
+
+	extractDir := filepath.Join(tmp, "extracted")
+	_, debPaths, err := Extract(rtPath, extractDir)
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if len(debPaths) != 2 {
+		t.Fatalf("expected 2 extracted debs, got %v", debPaths)
+	}
+	for _, p := range debPaths {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected extracted deb %s: %v", p, err)
+		}
 	}
 }
 
 func TestSelectCommonRuntimeRootsDeduplicatesT64Groups(t *testing.T) {
 	avail := map[string]bool{
-		"libc6":         true,
-		"libssl3t64":    true,
-		"libssl3":       true,
-		"libcurl4":      true,
-		"zlib1g":        true,
-		"ca-certificates": true,
+		"libc6":                        true,
+		"libssl3t64":                   true,
+		"libssl3":                      true,
+		"libcurl4":                     true,
+		"zlib1g":                       true,
+		"ca-certificates":              true,
+		"libgtk-3-0t64":                true,
+		"libgtk-3-0":                   true,
+		"libatspi2.0-0t64":             true,
+		"libnotify4":                   true,
+		"libnss3":                      true,
+		"libxss1":                      true,
+		"libxtst6":                     true,
+		"xdg-utils":                    true,
+		"libsecret-1-0":                true,
+		"libwebkit2gtk-4.1-0":          true,
+		"libsoup-3.0-0":                true,
+		"libqt5core5t64":               true,
+		"libqt5core5a":                 true,
+		"libqt5xml5t64":                true,
+		"libqt5xml5":                   true,
+		"libqt5concurrent5t64":         true,
+		"libqt5multimedia5":            true,
+		"qt5-gtk-platformtheme":        true,
+		"qt5-image-formats-plugins":    true,
+		"libqt5quickcontrols2-5":       true,
+		"qml-module-qtquick-controls2": true,
+		"libqt5websockets5":            true,
+		"libva2":                       true,
+		"libva-drm2":                   true,
+		"libva-x11-2":                  true,
+		"libva-wayland2":               true,
+		"libvdpau1":                    true,
+		"libqt6gui6t64":                true,
+		"libqt6svg6":                   true,
 	}
 	selected := make(map[string]bool)
-	selectCommonRuntimeRoots(avail, selected, false)
+	selectCommonRuntimeRoots(avail, selected)
 	if !selected["libssl3t64"] || selected["libssl3"] {
 		t.Fatalf("expected libssl3t64 preferred without libssl3 conflict, got %+v", selected)
 	}
-	if !selected["libcurl4"] || !selected["zlib1g"] || !selected["ca-certificates"] {
-		t.Fatalf("expected common libs selected, got %+v", selected)
+	if !selected["libgtk-3-0t64"] || selected["libgtk-3-0"] {
+		t.Fatalf("expected libgtk-3-0t64 preferred without libgtk-3-0 conflict, got %+v", selected)
 	}
-
-	// Desktop profile should pick t64 GUI/Electron variants cleanly.
-	desktopAvail := map[string]bool{
-		"libc6":            true,
-		"libgtk-3-0t64":    true,
-		"libgtk-3-0":       true,
-		"libatspi2.0-0t64": true,
-		"libnotify4":       true,
-		"libnss3":          true,
-		"libxss1":          true,
-		"libxtst6":         true,
-		"xdg-utils":          true,
-		"libsecret-1-0":       true,
-		"libwebkit2gtk-4.1-0": true,
-		"libsoup-3.0-0":       true,
-		"libqt5core5t64":      true,
-		"libqt5core5a":        true,
-		"libqt5xml5t64":       true,
-		"libqt5xml5":          true,
-		"libqt5concurrent5t64": true,
-		"libqt5multimedia5":   true,
-		"qt5-gtk-platformtheme": true,
-		"qt5-image-formats-plugins": true,
-		"libqt5quickcontrols2-5": true,
-		"qml-module-qtquick-controls2": true,
-		"libqt5websockets5":   true,
-		"libva2":              true,
-		"libva-drm2":          true,
-		"libva-x11-2":         true,
-		"libva-wayland2":      true,
-		"libvdpau1":           true,
-		"libqt6gui6t64":       true,
-		"libqt6svg6":          true,
+	if !selected["libqt5core5t64"] || selected["libqt5core5a"] {
+		t.Fatalf("expected libqt5core5t64 preferred without libqt5core5a conflict, got %+v", selected)
 	}
-	desktopSel := make(map[string]bool)
-	selectCommonRuntimeRoots(desktopAvail, desktopSel, true)
-	if !desktopSel["libgtk-3-0t64"] || desktopSel["libgtk-3-0"] {
-		t.Fatalf("expected libgtk-3-0t64 preferred without libgtk-3-0 conflict, got %+v", desktopSel)
-	}
-	if !desktopSel["libqt5core5t64"] || desktopSel["libqt5core5a"] {
-		t.Fatalf("expected libqt5core5t64 preferred without libqt5core5a conflict, got %+v", desktopSel)
-	}
-	if !desktopSel["libqt5xml5t64"] || desktopSel["libqt5xml5"] {
-		t.Fatalf("expected libqt5xml5t64 preferred without libqt5xml5 conflict, got %+v", desktopSel)
+	if !selected["libqt5xml5t64"] || selected["libqt5xml5"] {
+		t.Fatalf("expected libqt5xml5t64 preferred without libqt5xml5 conflict, got %+v", selected)
 	}
 	for _, want := range []string{
+		"libcurl4", "zlib1g", "ca-certificates",
 		"libatspi2.0-0t64", "libnotify4", "libnss3", "libxss1", "libxtst6",
 		"xdg-utils", "libsecret-1-0", "libwebkit2gtk-4.1-0", "libsoup-3.0-0",
 		"libqt5concurrent5t64", "libqt5multimedia5", "qt5-gtk-platformtheme",
@@ -317,8 +202,8 @@ func TestSelectCommonRuntimeRootsDeduplicatesT64Groups(t *testing.T) {
 		"libqt5websockets5", "libva2", "libva-drm2", "libva-x11-2", "libva-wayland2", "libvdpau1",
 		"libqt6gui6t64", "libqt6svg6",
 	} {
-		if !desktopSel[want] {
-			t.Fatalf("expected desktop runtime dep %s selected, got %+v", want, desktopSel)
+		if !selected[want] {
+			t.Fatalf("expected runtime dep %s selected, got %+v", want, selected)
 		}
 	}
 }
@@ -456,7 +341,6 @@ func TestRuntimeDeltaPackAndSequentialBaseline(t *testing.T) {
 	baseRT := filepath.Join(tmp, "noble.runtime.tar.zst")
 	_, err := Pack(context.Background(), PackOptions{
 		Kind:            KindRuntime,
-		Profile:         "minimal",
 		Distro:          "noble",
 		DeltaConfigPath: emptyDelta,
 		Roots:           []string{"libfoo1", "libssl3t64"},
@@ -517,6 +401,25 @@ func TestRuntimeDeltaPackAndSequentialBaseline(t *testing.T) {
 		t.Fatalf("expected only ffmpeg in sequential patch2, got %+v", patch2.Packages)
 	}
 
+	// Explicitly requesting an upgraded non-core package (libssl3t64 3.0.13-2 > 3.0.13-1 in baseRT) must pack it.
+	sslUpgradePath := filepath.Join(tmp, "ssl-upgrade.runtime-delta.tar.zst")
+	sslUpgrade, err := Pack(context.Background(), PackOptions{
+		Kind:             KindRuntimeDelta,
+		DeltaConfigPath:  emptyDelta,
+		BaseRuntimePaths: []string{baseRT},
+		Roots:            []string{"libssl3t64"},
+		Sources:          []repo.Source{{URI: srv.URL, Suite: "noble", Components: []string{"main"}, Arch: "amd64", Trusted: true}},
+		ClientOpts:       repo.ClientOptions{AllowUnsigned: true},
+		CacheDir:         filepath.Join(tmp, "cache-ssl"),
+		OutputPath:       sslUpgradePath,
+	})
+	if err != nil {
+		t.Fatalf("Pack libssl3t64 upgrade delta: %v", err)
+	}
+	if len(sslUpgrade.Packages) != 1 || sslUpgrade.Packages[0].Package != "libssl3t64" || sslUpgrade.Packages[0].Version != "3.0.13-2" {
+		t.Fatalf("expected upgraded libssl3t64 3.0.13-2 in delta, got %+v", sslUpgrade.Packages)
+	}
+
 	// Incompatible package requiring locked libc6 >= 2.40 must fail with full rebuild guidance.
 	_, err = Pack(context.Background(), PackOptions{
 		Kind:             KindRuntimeDelta,
@@ -540,7 +443,7 @@ func TestParseAndPackRuntimeDefaultPlusDeltaConfigs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseRuntimePackageList: %v", err)
 	}
-	if len(parsed.BaseEntries) != 3 || len(parsed.DesktopEntries) != 2 {
+	if len(parsed.Entries) != 5 {
 		t.Fatalf("unexpected parsed entries: %+v", parsed)
 	}
 	if len(parsed.ExposeShims) != 2 || parsed.ExposeShims[0] != "ffmpeg" || parsed.ExposeShims[1] != "python3" {
@@ -620,7 +523,6 @@ func TestParseAndPackRuntimeDefaultPlusDeltaConfigs(t *testing.T) {
 	fullOut := filepath.Join(tmp, "full.runtime.tar.zst")
 	fullManifest, err := Pack(context.Background(), PackOptions{
 		Kind:              KindRuntime,
-		Profile:           "common",
 		Distro:            "noble",
 		DefaultConfigPath: defCfgPath,
 		DeltaConfigPath:   deltaCfgPath,
@@ -640,7 +542,6 @@ func TestParseAndPackRuntimeDefaultPlusDeltaConfigs(t *testing.T) {
 	deltaOut := filepath.Join(tmp, "extra.runtime-delta.tar.zst")
 	deltaManifest, err := Pack(context.Background(), PackOptions{
 		Kind:              KindRuntimeDelta,
-		Profile:           "common",
 		Distro:            "noble",
 		DefaultConfigPath: defCfgPath,
 		DeltaConfigPath:   deltaCfgPath,

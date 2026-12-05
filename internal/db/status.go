@@ -2,14 +2,12 @@ package db
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/apt-local/apt-local/internal/deb"
 )
@@ -153,12 +151,8 @@ func (s *Store) RecordInstallWithStatus(ctrl deb.ControlArchive, files []string,
 	}
 
 	pkgName := ctrl.Meta.Package
-	listContent := strings.Join(files, "\n")
-	if listContent != "" {
-		listContent += "\n"
-	}
-	if err := os.WriteFile(filepath.Join(s.InfoDir, pkgName+".list"), []byte(listContent), 0o644); err != nil {
-		return fmt.Errorf("write %s.list: %w", pkgName, err)
+	if err := s.WriteFilesList(pkgName, files); err != nil {
+		return err
 	}
 
 	if len(ctrl.Conffiles) > 0 {
@@ -202,6 +196,21 @@ func (s *Store) SetPackageStatus(pkgName, statusValue string) error {
 	pkg.Meta.Status = statusValue
 	pkgs[pkgName] = pkg
 	return s.writeStatus(pkgs)
+}
+
+// WriteFilesList writes the tracked file paths installed by pkgName into db/info/<pkg>.list.
+func (s *Store) WriteFilesList(pkgName string, files []string) error {
+	if err := os.MkdirAll(s.InfoDir, 0o755); err != nil {
+		return fmt.Errorf("create info dir: %w", err)
+	}
+	listContent := strings.Join(files, "\n")
+	if listContent != "" {
+		listContent += "\n"
+	}
+	if err := os.WriteFile(filepath.Join(s.InfoDir, pkgName+".list"), []byte(listContent), 0o644); err != nil {
+		return fmt.Errorf("write %s.list: %w", pkgName, err)
+	}
+	return nil
 }
 
 // ReadFilesList returns the tracked file paths installed by pkgName in this user env.
@@ -487,77 +496,4 @@ func canonicalHeader(lower string) string {
 		}
 	}
 	return strings.Join(parts, "-")
-}
-
-// Snapshot captures an air-gapped target machine's installed package baseline and GLIBC version
-// so an online machine can calculate exact delta dependency bundles.
-type Snapshot struct {
-	Version    int       `json:"version"`
-	Arch       string    `json:"arch"`
-	HostGlibc  string    `json:"host_glibc,omitempty"`
-	ExportedAt time.Time `json:"exported_at"`
-	StatusRaw  string    `json:"status_raw"`
-}
-
-// ExportSnapshot serializes host + user dpkg status into a portable snapshot file.
-func ExportSnapshot(hostStatusPath string, userStore *Store, hostGlibc string) (Snapshot, error) {
-	var combined bytes.Buffer
-	if hostBytes, err := os.ReadFile(hostStatusPath); err == nil {
-		combined.Write(hostBytes)
-	}
-	if userStore != nil {
-		if userBytes, err := os.ReadFile(userStore.StatusPath()); err == nil && len(userBytes) > 0 {
-			if combined.Len() > 0 && !bytes.HasSuffix(combined.Bytes(), []byte("\n\n")) {
-				combined.WriteByte('\n')
-			}
-			combined.Write(userBytes)
-		}
-	}
-	return Snapshot{
-		Version:    1,
-		Arch:       "amd64",
-		HostGlibc:  hostGlibc,
-		ExportedAt: time.Now().UTC(),
-		StatusRaw:  combined.String(),
-	}, nil
-}
-
-// WriteSnapshot writes a Snapshot to disk as formatted JSON.
-func WriteSnapshot(path string, snap Snapshot) error {
-	data, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal snapshot: %w", err)
-	}
-	if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("write snapshot %s: %w", path, err)
-	}
-	return nil
-}
-
-// LoadSnapshot parses a Snapshot file and returns its installed package map.
-func LoadSnapshot(path string) (Snapshot, map[string]InstalledPackage, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return Snapshot{}, nil, fmt.Errorf("read snapshot %s: %w", path, err)
-	}
-	var snap Snapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
-		return Snapshot{}, nil, fmt.Errorf("parse snapshot %s: %w", path, err)
-	}
-	stanzas, err := deb.ParseStanzas(strings.NewReader(snap.StatusRaw))
-	if err != nil {
-		return Snapshot{}, nil, fmt.Errorf("parse snapshot status: %w", err)
-	}
-	pkgs := make(map[string]InstalledPackage, len(stanzas))
-	for _, st := range stanzas {
-		meta, err := deb.MetaFromStanza(st)
-		if err != nil {
-			return Snapshot{}, nil, err
-		}
-		if meta.Package == "" || !isInstalledStatus(meta.Status) {
-			continue
-		}
-		pkgs[meta.Package] = InstalledPackage{Meta: meta, Source: "host"}
-	}
-	return snap, pkgs, nil
 }

@@ -1,0 +1,351 @@
+#!/bin/sh
+# Rootless update-alternatives shim for apt-local maintainer scripts.
+# In isolated mode, delegates to real /usr/bin/update-alternatives when present.
+# In host-aware mode, records alternative definitions under /var/lib/apt-local/alternatives
+# so apt-local can materialize symlinks in the user rootfs without host root permissions.
+
+if [ "${APT_LOCAL_MODE:-}" = "isolated" ] && [ -x /usr/bin/update-alternatives ]; then
+  exec /usr/bin/update-alternatives "$@"
+fi
+
+ALT_STATE_DIR="/var/lib/apt-local/alternatives"
+TAB=$(printf '\t')
+
+sanitize_name() {
+  basename -- "$1"
+}
+
+find_real_ua() {
+  for cand in /usr/bin/update-alternatives /usr/sbin/update-alternatives; do
+    if [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+action=""
+alt_link=""
+alt_name=""
+alt_path=""
+alt_prio=""
+slaves=""
+
+orig_count=$#
+i=1
+eval_args=""
+# Parse CLI flags supporting --install, --slave, --remove, --remove-all, --set, --auto, etc.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --install)
+      if [ $# -lt 5 ]; then
+        exit 0
+      fi
+      action="install"
+      alt_link="$2"
+      alt_name=$(sanitize_name "$3")
+      alt_path="$4"
+      alt_prio="$5"
+      shift 5
+      ;;
+    --slave)
+      if [ $# -lt 4 ]; then
+        exit 0
+      fi
+      slink="$2"
+      sname=$(sanitize_name "$3")
+      spath="$4"
+      if [ -n "$slink" ] && [ -n "$sname" ] && [ -n "$spath" ]; then
+        entry="${slink}|${sname}|${spath}"
+        if [ -n "$slaves" ]; then
+          slaves="${slaves};${entry}"
+        else
+          slaves="$entry"
+        fi
+      fi
+      shift 4
+      ;;
+    --remove)
+      if [ $# -lt 3 ]; then
+        exit 0
+      fi
+      action="remove"
+      alt_name=$(sanitize_name "$2")
+      alt_path="$3"
+      shift 3
+      ;;
+    --remove-all|--auto|--config|--query|--display|--list)
+      if [ $# -lt 2 ]; then
+        exit 0
+      fi
+      action="${1#--}"
+      alt_name=$(sanitize_name "$2")
+      shift 2
+      ;;
+    --set)
+      if [ $# -lt 3 ]; then
+        exit 0
+      fi
+      action="set"
+      alt_name=$(sanitize_name "$2")
+      alt_path="$3"
+      shift 3
+      ;;
+    --get-selections)
+      action="get-selections"
+      shift 1
+      ;;
+    --altdir|--admindir)
+      shift 2 2>/dev/null || break
+      ;;
+    -*)
+      shift 1
+      ;;
+    *)
+      shift 1
+      ;;
+  esac
+done
+
+apply_winner_best_effort() {
+  db="$1"
+  name="$2"
+  [ -f "$db" ] || return 0
+
+  mode="auto"
+  manual=""
+  mlink=""
+  win_prio=""
+  win_path=""
+  win_slaves=""
+  first=1
+
+  while IFS="$TAB" read -r kind f1 f2 f3 f4; do
+    case "$kind" in
+      meta)
+        mode="$f1"
+        manual="$f2"
+        mlink="$f3"
+        ;;
+      alt)
+        prio="$f1"
+        path="$f2"
+        slv="$f4"
+        case "$prio" in
+          ''|*[!0-9-]*) prio=0 ;;
+        esac
+        if [ "$mode" = "manual" ] && [ -n "$manual" ] && [ "$path" = "$manual" ]; then
+          win_path="$path"
+          win_slaves="$slv"
+          break
+        fi
+        if [ "$first" -eq 1 ] || [ "$prio" -gt "$win_prio" ]; then
+          first=0
+          win_prio="$prio"
+          win_path="$path"
+          win_slaves="$slv"
+        fi
+        ;;
+    esac
+  done < "$db"
+
+  [ -n "$win_path" ] && [ -n "$mlink" ] || return 0
+
+  mkdir -p /etc/alternatives "$(dirname "$mlink")" 2>/dev/null || true
+  if ln -sf "$win_path" "/etc/alternatives/$name" 2>/dev/null; then
+    ln -sf "/etc/alternatives/$name" "$mlink" 2>/dev/null || ln -sf "$win_path" "$mlink" 2>/dev/null || true
+  else
+    ln -sf "$win_path" "$mlink" 2>/dev/null || true
+  fi
+
+  if [ -n "$win_slaves" ]; then
+    old_ifs="$IFS"
+    IFS=";"
+    for s in $win_slaves; do
+      IFS="|"
+      set -- $s
+      slink="$1"; sname="$2"; spath="$3"
+      if [ -n "$slink" ] && [ -n "$sname" ] && [ -n "$spath" ]; then
+        mkdir -p "$(dirname "$slink")" 2>/dev/null || true
+        if ln -sf "$spath" "/etc/alternatives/$sname" 2>/dev/null; then
+          ln -sf "/etc/alternatives/$sname" "$slink" 2>/dev/null || ln -sf "$spath" "$slink" 2>/dev/null || true
+        else
+          ln -sf "$spath" "$slink" 2>/dev/null || true
+        fi
+      fi
+    done
+    IFS="$old_ifs"
+  fi
+}
+
+mkdir -p "$ALT_STATE_DIR" 2>/dev/null || exit 0
+db_file="$ALT_STATE_DIR/${alt_name}.db"
+tmp_file="$ALT_STATE_DIR/.${alt_name}.db.tmp.$$"
+
+case "$action" in
+  install)
+    [ -n "$alt_name" ] && [ -n "$alt_link" ] && [ -n "$alt_path" ] || exit 0
+    mode="auto"
+    manual=""
+    old_lines=""
+    if [ -f "$db_file" ]; then
+      while IFS="$TAB" read -r kind f1 f2 f3 f4; do
+        case "$kind" in
+          meta)
+            mode="$f1"
+            manual="$f2"
+            ;;
+          alt)
+            if [ "$f2" != "$alt_path" ]; then
+              old_lines="${old_lines}${kind}${TAB}${f1}${TAB}${f2}${TAB}${f3}${TAB}${f4}
+"
+            fi
+            ;;
+        esac
+      done < "$db_file"
+    fi
+    {
+      printf 'meta\t%s\t%s\t%s\n' "$mode" "$manual" "$alt_link"
+      printf '%s' "$old_lines"
+      printf 'alt\t%s\t%s\t%s\t%s\n' "${alt_prio:-0}" "$alt_path" "${DPKG_MAINTSCRIPT_PACKAGE:-}" "$slaves"
+    } > "$tmp_file" && mv -f "$tmp_file" "$db_file"
+    apply_winner_best_effort "$db_file" "$alt_name"
+    ;;
+
+  set)
+    [ -n "$alt_name" ] && [ -n "$alt_path" ] && [ -f "$db_file" ] || exit 0
+    mlink=""
+    old_lines=""
+    found=0
+    while IFS="$TAB" read -r kind f1 f2 f3 f4; do
+      case "$kind" in
+        meta)
+          mlink="$f3"
+          ;;
+        alt)
+          if [ "$f2" = "$alt_path" ]; then
+            found=1
+          fi
+          old_lines="${old_lines}${kind}${TAB}${f1}${TAB}${f2}${TAB}${f3}${TAB}${f4}
+"
+          ;;
+      esac
+    done < "$db_file"
+    if [ "$found" -eq 1 ]; then
+      {
+        printf 'meta\tmanual\t%s\t%s\n' "$alt_path" "$mlink"
+        printf '%s' "$old_lines"
+      } > "$tmp_file" && mv -f "$tmp_file" "$db_file"
+      apply_winner_best_effort "$db_file" "$alt_name"
+    fi
+    ;;
+
+  auto)
+    [ -n "$alt_name" ] && [ -f "$db_file" ] || exit 0
+    mlink=""
+    old_lines=""
+    while IFS="$TAB" read -r kind f1 f2 f3 f4; do
+      case "$kind" in
+        meta) mlink="$f3" ;;
+        alt) old_lines="${old_lines}${kind}${TAB}${f1}${TAB}${f2}${TAB}${f3}${TAB}${f4}
+" ;;
+      esac
+    done < "$db_file"
+    {
+      printf 'meta\tauto\t\t%s\n' "$mlink"
+      printf '%s' "$old_lines"
+    } > "$tmp_file" && mv -f "$tmp_file" "$db_file"
+    apply_winner_best_effort "$db_file" "$alt_name"
+    ;;
+
+  remove)
+    [ -n "$alt_name" ] && [ -f "$db_file" ] || exit 0
+    mode="auto"
+    manual=""
+    mlink=""
+    kept_lines=""
+    kept_count=0
+    removed_slaves=""
+    while IFS="$TAB" read -r kind f1 f2 f3 f4; do
+      case "$kind" in
+        meta)
+          mode="$f1"
+          manual="$f2"
+          mlink="$f3"
+          ;;
+        alt)
+          if [ "$f2" = "$alt_path" ] || [ "$mlink" = "$alt_path" ]; then
+            [ -n "$f4" ] && removed_slaves="$f4"
+            [ "$manual" = "$f2" ] && { mode="auto"; manual=""; }
+          else
+            kept_count=$((kept_count + 1))
+            kept_lines="${kept_lines}${kind}${TAB}${f1}${TAB}${f2}${TAB}${f3}${TAB}${f4}
+"
+          fi
+          ;;
+      esac
+    done < "$db_file"
+    if [ "$kept_count" -gt 0 ]; then
+      {
+        printf 'meta\t%s\t%s\t%s\n' "$mode" "$manual" "$mlink"
+        printf '%s' "$kept_lines"
+      } > "$tmp_file" && mv -f "$tmp_file" "$db_file"
+      apply_winner_best_effort "$db_file" "$alt_name"
+    else
+      printf 'rm\t%s\t%s\t%s\n' "$alt_name" "$mlink" "$removed_slaves" >> "$ALT_STATE_DIR/.removed"
+      rm -f "$db_file"
+      rm -f "/etc/alternatives/$alt_name" "$mlink" 2>/dev/null || true
+    fi
+    ;;
+
+  remove-all)
+    [ -n "$alt_name" ] && [ -f "$db_file" ] || exit 0
+    mlink=""
+    removed_slaves=""
+    while IFS="$TAB" read -r kind f1 f2 f3 f4; do
+      case "$kind" in
+        meta) mlink="$f3" ;;
+        alt) [ -n "$f4" ] && removed_slaves="$f4" ;;
+      esac
+    done < "$db_file"
+    printf 'rm\t%s\t%s\t%s\n' "$alt_name" "$mlink" "$removed_slaves" >> "$ALT_STATE_DIR/.removed"
+    rm -f "$db_file"
+    rm -f "/etc/alternatives/$alt_name" "$mlink" 2>/dev/null || true
+    ;;
+
+  query|display|list)
+    if [ -f "$db_file" ]; then
+      while IFS="$TAB" read -r kind f1 f2 f3 f4; do
+        case "$kind" in
+          meta)
+            [ "$action" = "query" ] && printf 'Name: %s\nLink: %s\nStatus: %s\n\n' "$alt_name" "$f3" "$f1"
+            [ "$action" = "display" ] && printf '%s - %s mode\n  link currently points to %s\n' "$alt_name" "$f1" "$f3"
+            ;;
+          alt)
+            [ "$action" = "query" ] && printf 'Alternative: %s\nPriority: %s\n\n' "$f2" "$f1"
+            [ "$action" = "display" ] && printf '%s - priority %s\n' "$f2" "$f1"
+            [ "$action" = "list" ] && printf '%s\n' "$f2"
+            ;;
+        esac
+      done < "$db_file"
+    elif real=$(find_real_ua); then
+      exec "$real" "--$action" "$alt_name"
+    fi
+    ;;
+
+  get-selections)
+    for f in "$ALT_STATE_DIR"/*.db; do
+      [ -f "$f" ] || continue
+      name=$(basename "$f" .db)
+      while IFS="$TAB" read -r kind f1 f2 f3 f4; do
+        if [ "$kind" = "meta" ]; then
+          printf '%-30s %-8s %s\n' "$name" "$f1" "$f3"
+          break
+        fi
+      done < "$f"
+    done
+    ;;
+esac
+
+exit 0

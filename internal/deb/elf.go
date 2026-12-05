@@ -8,9 +8,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var glibcBannerRe = regexp.MustCompile(`GNU C Library [^\x00\n]{0,200}release version (\d+\.\d+(?:\.\d+)?)`)
 
 // ELFInfo captures dynamic linking and GLIBC symbol-version requirements for an ELF binary/library.
 type ELFInfo struct {
@@ -24,6 +27,16 @@ type ELFInfo struct {
 // InspectELF inspects ELF metadata from an io.ReaderAt (e.g. file or bytes.Reader).
 // Returns (info, true, nil) for ELF files, or (zero, false, nil) if data is not an ELF file.
 func InspectELF(r io.ReaderAt) (ELFInfo, bool, error) {
+	return inspectELF(r, false)
+}
+
+// InspectLibcELF inspects ELF metadata for a libc.so.6 image, combining SHT_GNU_VERDEF
+// symbol versions with the embedded GNU C Library release banner.
+func InspectLibcELF(r io.ReaderAt) (ELFInfo, bool, error) {
+	return inspectELF(r, true)
+}
+
+func inspectELF(r io.ReaderAt, checkBanner bool) (ELFInfo, bool, error) {
 	var magic [4]byte
 	if _, err := r.ReadAt(magic[:], 0); err != nil {
 		return ELFInfo{}, false, nil
@@ -53,66 +66,212 @@ func InspectELF(r io.ReaderAt) (ELFInfo, bool, error) {
 		info.Needed = libs
 	}
 
-	dynstr, err := readSectionByName(f, ".dynstr")
-	if err != nil {
-		return info, true, nil
-	}
+	if dynstr, err := readSectionByName(f, ".dynstr"); err == nil {
+		if verneed, err := readSectionByType(f, elf.SHT_GNU_VERNEED); err == nil && len(verneed) > 0 {
+			reqs := parseVerneed(f.ByteOrder, verneed, dynstr)
+			for _, r := range reqs {
+				if strings.HasPrefix(r, "GLIBC_") {
+					info.AllRequiredGlibc = append(info.AllRequiredGlibc, r)
+					if isNumericGlibcTag(r) && CompareGlibcTags(r, info.RequiredGLIBC) > 0 {
+						info.RequiredGLIBC = r
+					}
+				}
+			}
+		}
 
-	if verneed, err := readSectionByType(f, elf.SHT_GNU_VERNEED); err == nil && len(verneed) > 0 {
-		reqs := parseVerneed(f.ByteOrder, verneed, dynstr)
-		for _, r := range reqs {
-			if strings.HasPrefix(r, "GLIBC_") {
-				info.AllRequiredGlibc = append(info.AllRequiredGlibc, r)
-				if CompareGlibcTags(r, info.RequiredGLIBC) > 0 {
-					info.RequiredGLIBC = r
+		if verdef, err := readSectionByType(f, elf.SHT_GNU_VERDEF); err == nil && len(verdef) > 0 {
+			defs := parseVerdef(f.ByteOrder, verdef, dynstr)
+			for _, d := range defs {
+				if isNumericGlibcTag(d) && CompareGlibcTags(d, info.ProvidedGLIBC) > 0 {
+					info.ProvidedGLIBC = d
 				}
 			}
 		}
 	}
 
-	if verdef, err := readSectionByType(f, elf.SHT_GNU_VERDEF); err == nil && len(verdef) > 0 {
-		defs := parseVerdef(f.ByteOrder, verdef, dynstr)
-		for _, d := range defs {
-			if strings.HasPrefix(d, "GLIBC_") && d != "GLIBC_PRIVATE" && CompareGlibcTags(d, info.ProvidedGLIBC) > 0 {
-				info.ProvidedGLIBC = d
-			}
+	if checkBanner {
+		if bannerTag := readLibcBannerTag(f); bannerTag != "" && CompareGlibcTags(bannerTag, info.ProvidedGLIBC) > 0 {
+			info.ProvidedGLIBC = bannerTag
 		}
 	}
 
 	return info, true, nil
 }
 
-// InspectHostGlibc probes the host's amd64 libc.so.6 to find the highest GLIBC_* version provided.
+// InspectHostGlibc probes the host's amd64 glibc shared libraries to find the highest GLIBC_* version available.
 func InspectHostGlibc() (string, string, error) {
 	return InspectGlibcInRoot("/")
 }
 
-// InspectGlibcInRoot probes a rootfs (or "/" for host) for amd64 libc.so.6 and returns
-// its path and the highest GLIBC_* version provided.
+// InspectGlibcInRoot probes a rootfs (or "/" for host) for amd64 glibc shared libraries
+// and returns the primary libc.so.6 path (if found) and the highest GLIBC_* version available.
 func InspectGlibcInRoot(rootfs string) (string, string, error) {
 	if rootfs == "" {
 		rootfs = "/"
 	}
-	candidates := []string{
-		filepath.Join(rootfs, "lib", "x86_64-linux-gnu", "libc.so.6"),
-		filepath.Join(rootfs, "usr", "lib", "x86_64-linux-gnu", "libc.so.6"),
-		filepath.Join(rootfs, "lib64", "libc.so.6"),
+	libDirs := []string{
+		"lib/x86_64-linux-gnu",
+		"usr/lib/x86_64-linux-gnu",
+		"lib64",
+		"usr/lib64",
 	}
-	for _, path := range candidates {
-		f, err := os.Open(path)
+	libNames := []string{
+		"libc.so.6",
+		"libpthread.so.0",
+		"libm.so.6",
+		"librt.so.1",
+		"libdl.so.2",
+		"libresolv.so.2",
+		"ld-linux-x86-64.so.2",
+	}
+
+	var seen []os.FileInfo
+	isSeen := func(fi os.FileInfo) bool {
+		for _, prev := range seen {
+			if os.SameFile(prev, fi) {
+				return true
+			}
+		}
+		seen = append(seen, fi)
+		return false
+	}
+
+	var libcPath string
+	var bestPath string
+	var bestVersion string
+
+	for _, dir := range libDirs {
+		for _, name := range libNames {
+			relPath := dir + "/" + name
+			resolvedPath, f, err := openInRoot(rootfs, relPath)
+			if err != nil {
+				continue
+			}
+			fi, statErr := f.Stat()
+			if statErr == nil && isSeen(fi) {
+				_ = f.Close()
+				continue
+			}
+			isLibc := name == "libc.so.6"
+			info, isELF, parseErr := inspectELF(f, isLibc)
+			_ = f.Close()
+			if parseErr != nil || !isELF {
+				continue
+			}
+			if isLibc && libcPath == "" {
+				libcPath = resolvedPath
+			}
+			if info.ProvidedGLIBC != "" && CompareGlibcTags(info.ProvidedGLIBC, bestVersion) > 0 {
+				bestVersion = info.ProvidedGLIBC
+				bestPath = resolvedPath
+			}
+		}
+	}
+
+	if bestVersion == "" {
+		return "", "", os.ErrNotExist
+	}
+	if libcPath != "" {
+		return libcPath, bestVersion, nil
+	}
+	return bestPath, bestVersion, nil
+}
+
+func openInRoot(rootfs, relPath string) (string, *os.File, error) {
+	if rootfs == "/" {
+		p := filepath.Join("/", filepath.FromSlash(relPath))
+		f, err := os.Open(p)
+		return p, f, err
+	}
+
+	rootfs = filepath.Clean(rootfs)
+	cur := rootfs
+	parts := strings.Split(strings.Trim(relPath, "/"), "/")
+	for hop := 0; hop < 16; hop++ {
+		escaped := false
+		for i, part := range parts {
+			if part == "" || part == "." {
+				continue
+			}
+			next := filepath.Join(cur, part)
+			fi, err := os.Lstat(next)
+			if err != nil {
+				return "", nil, err
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(next)
+				if err != nil {
+					return "", nil, err
+				}
+				rem := parts[i+1:]
+				if filepath.IsAbs(target) || strings.HasPrefix(target, "/") {
+					cur = rootfs
+					targetParts := strings.Split(strings.Trim(filepath.ToSlash(target), "/"), "/")
+					parts = append(targetParts, rem...)
+				} else {
+					resolved := filepath.Clean(filepath.Join(cur, target))
+					rel, relErr := filepath.Rel(rootfs, resolved)
+					if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						return "", nil, os.ErrPermission
+					}
+					cur = rootfs
+					var relParts []string
+					if rel != "." {
+						relParts = strings.Split(filepath.ToSlash(rel), "/")
+					}
+					parts = append(relParts, rem...)
+				}
+				escaped = true
+				break
+			}
+			cur = next
+		}
+		if !escaped {
+			f, err := os.Open(cur)
+			return cur, f, err
+		}
+	}
+	return "", nil, os.ErrInvalid
+}
+
+func readLibcBannerTag(f *elf.File) string {
+	for _, sec := range f.Sections {
+		if sec.Name != ".rodata" && !strings.HasPrefix(sec.Name, ".rodata.") {
+			continue
+		}
+		data, err := sec.Data()
 		if err != nil {
 			continue
 		}
-		info, isELF, parseErr := InspectELF(f)
-		_ = f.Close()
-		if parseErr != nil || !isELF {
-			continue
-		}
-		if info.ProvidedGLIBC != "" {
-			return path, info.ProvidedGLIBC, nil
+		if m := glibcBannerRe.FindSubmatch(data); len(m) == 2 {
+			tag := "GLIBC_" + string(m[1])
+			if isNumericGlibcTag(tag) {
+				return tag
+			}
 		}
 	}
-	return "", "", os.ErrNotExist
+	return ""
+}
+
+func isNumericGlibcTag(tag string) bool {
+	if !strings.HasPrefix(tag, "GLIBC_") {
+		return false
+	}
+	s := strings.TrimPrefix(tag, "GLIBC_")
+	if s == "" {
+		return false
+	}
+	for _, part := range strings.Split(s, ".") {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // CompareGlibcTags compares two GLIBC version tags (e.g., "GLIBC_2.34" vs "GLIBC_2.2.5").

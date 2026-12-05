@@ -241,7 +241,13 @@ func scanDataTarGlibc(memberName string, r io.Reader) (string, string, error) {
 		copy(full[:4], hdrBuf[:])
 		copy(full[4:], rest)
 
-		info, isELF, err := InspectELF(bytes.NewReader(full))
+		var info ELFInfo
+		var isELF bool
+		if path.Base(path.Clean(hdr.Name)) == "libc.so.6" {
+			info, isELF, err = InspectLibcELF(bytes.NewReader(full))
+		} else {
+			info, isELF, err = InspectELF(bytes.NewReader(full))
+		}
 		if err == nil && isELF {
 			if info.RequiredGLIBC != "" && CompareGlibcTags(info.RequiredGLIBC, maxGlibc) > 0 {
 				maxGlibc = info.RequiredGLIBC

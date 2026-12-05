@@ -16,55 +16,18 @@ func TestSelectBackend(t *testing.T) {
 		t.Fatalf("SelectBackend(auto, userns+ovl) = (%v, %v)", b, err)
 	}
 
-	b, err = SelectBackend(config.BackendAuto, Capabilities{UserNS: true, FUSEDevice: true, FuseOverlayPath: "/opt/fuse-overlayfs"})
-	if err != nil || b.Name() != "userns+fuse-overlayfs" {
-		t.Fatalf("SelectBackend(auto, userns+fuse-ovl) = (%v, %v)", b, err)
-	}
-
 	b, err = SelectBackend(config.BackendAuto, Capabilities{UserNS: true})
 	if err != nil || b.Name() != "userns+bind-merge" {
 		t.Fatalf("SelectBackend(auto, userns+bind) = (%v, %v)", b, err)
 	}
 
-	b, err = SelectBackend(config.BackendAuto, Capabilities{UserNS: false, PRootPath: "/opt/proot", PtraceAllowed: true})
-	if err != nil || b.Name() != "proot" {
-		t.Fatalf("SelectBackend(auto, proot) = (%v, %v)", b, err)
-	}
-
 	b, err = SelectBackend(config.BackendAuto, Capabilities{UserNS: false})
 	if err != nil || b.Name() != "prefix" {
-		t.Fatalf("SelectBackend(auto, no userns/proot) = (%v, %v)", b, err)
+		t.Fatalf("SelectBackend(auto, no userns) = (%v, %v)", b, err)
 	}
 
 	if _, err := SelectBackend(config.BackendUserNS, Capabilities{UserNS: false, UserNSNote: "disabled"}); err == nil {
 		t.Fatalf("expected error when userns explicitly requested but unavailable")
-	}
-}
-
-func TestBuildPRootArgsIsolated(t *testing.T) {
-	tmp := t.TempDir()
-	layout := config.EnvLayout{
-		Config:  config.EnvConfig{Name: "iso", Mode: config.ModeIsolated},
-		RootFS:  filepath.Join(tmp, "rootfs"),
-		WorkDir: filepath.Join(tmp, "work"),
-		RunDir:  filepath.Join(tmp, "run"),
-		LogsDir: filepath.Join(tmp, "logs"),
-	}
-	_ = os.MkdirAll(layout.RootFS, 0o755)
-	_ = os.MkdirAll(layout.RunDir, 0o755)
-
-	args, err := buildPRootArgs(ExecSpec{
-		Layout:  layout,
-		Command: "/usr/bin/jq",
-		Args:    []string{"--version"},
-		Cwd:     "/",
-	})
-	if err != nil {
-		t.Fatalf("buildPRootArgs: %v", err)
-	}
-	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "-0 -r "+layout.RootFS) || !strings.Contains(joined, "/usr/bin/jq --version") {
-		t.Fatalf("unexpected proot args: %v", args)
 	}
 }
 
@@ -73,13 +36,9 @@ func TestDBusSocketAndAdjustGUIArgs(t *testing.T) {
 	if sock != "/run/user/1000/bus" {
 		t.Fatalf("DBusUnixSocketPath = %q, want /run/user/1000/bus", sock)
 	}
-	args := AdjustGUIArgs("/usr/bin/code", []string{"--verbose"}, "proot")
-	if len(args) != 2 || args[0] != "--no-sandbox" || args[1] != "--verbose" {
-		t.Fatalf("AdjustGUIArgs(proot) = %v", args)
-	}
 
-	// UserNS backends also run with uid=0 inside the namespace and must inject --no-sandbox for Electron apps like utools.
-	for _, backend := range []string{"userns+overlayfs", "userns+fuse-overlayfs", "userns+bind-merge"} {
+	// UserNS backends run with uid=0 inside the namespace and must inject --no-sandbox for Electron apps like utools.
+	for _, backend := range []string{"userns+overlayfs", "userns+bind-merge"} {
 		uArgs := AdjustGUIArgs("/opt/uTools/utools", []string{"--flag"}, backend)
 		if len(uArgs) != 2 || uArgs[0] != "--no-sandbox" || uArgs[1] != "--flag" {
 			t.Fatalf("AdjustGUIArgs(%s, utools) = %v", backend, uArgs)
@@ -258,5 +217,79 @@ func TestResolvePrefixLinkerInvocation(t *testing.T) {
 	execBin2, _, used2 := resolvePrefixLinkerInvocation(rootfs, "myscript", scriptPath, nil)
 	if used2 || execBin2 != scriptPath {
 		t.Fatalf("expected non-ELF script not to use ld-linux, got (%q, %v)", execBin2, used2)
+	}
+}
+
+func TestGUIEnvVarsAndResolveIMEnv(t *testing.T) {
+	t.Setenv("DISPLAY", ":0")
+	t.Setenv("GTK_IM_MODULE", "fcitx")
+	t.Setenv("QT_IM_MODULE", "ibus")
+	t.Setenv("XMODIFIERS", "@im=ibus")
+	t.Setenv("LANG", "zh_CN.UTF-8")
+
+	vars := GUIEnvVars()
+	joined := strings.Join(vars, "\n")
+	for _, want := range []string{
+		"DISPLAY=:0",
+		"GTK_IM_MODULE=fcitx",
+		"QT_IM_MODULE=ibus",
+		"XMODIFIERS=@im=ibus",
+		"LANG=zh_CN.UTF-8",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("GUIEnvVars missing %q in:\n%s", want, joined)
+		}
+	}
+
+	cacheSample := `
+"/usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/im-fcitx5.so"
+"fcitx" "Fcitx5" "fcitx5" "/usr/locale" "ja:ko:zh:*"
+"fcitx5" "Fcitx5" "fcitx5" "/usr/locale" "ja:ko:zh:*"
+"/usr/lib/x86_64-linux-gnu/gtk-3.0/3.0.0/immodules/im-xim.so"
+"xim" "X Input Method" "gtk30" "/usr/share/locale" "ko:ja:th:zh"
+`
+	mods := make(map[string]bool)
+	parseGTKIMModulesCache(cacheSample, mods)
+	if !mods["fcitx"] || !mods["fcitx5"] || !mods["xim"] {
+		t.Fatalf("unexpected parsed immodules: %v", mods)
+	}
+
+	hostAware := config.EnvLayout{Config: config.EnvConfig{Name: "default", Mode: config.ModeHostAware}}
+	// Host running fcitx5 without GTK_IM_MODULE set (common on Ubuntu GNOME X11).
+	envMap := map[string]string{
+		"DISPLAY":          ":0",
+		"XDG_SESSION_TYPE": "x11",
+		"XMODIFIERS":       "@im=ibus",
+		"QT_IM_MODULE":     "ibus",
+	}
+	res := resolveIMEnv(hostAware, func(k string) string { return envMap[k] }, "fcitx5", mods, false, true)
+	if strings.Join(res, ",") != "GTK_IM_MODULE=fcitx" {
+		t.Fatalf("resolveIMEnv(fcitx5, unset GTK_IM_MODULE) = %v, want [GTK_IM_MODULE=fcitx]", res)
+	}
+
+	// Isolated runtime missing fcitx5 GTK/Qt modules should append :xim and fallback Qt to ibus when fcitx5 runs.
+	isolated := config.EnvLayout{Config: config.EnvConfig{Name: "noble", Mode: config.ModeIsolated}}
+	isoMods := map[string]bool{"xim": true, "wayland": true}
+	isoEnv := map[string]string{
+		"GTK_IM_MODULE": "fcitx",
+		"QT_IM_MODULE":  "fcitx",
+		"XMODIFIERS":    "@im=fcitx",
+	}
+	resIso := resolveIMEnv(isolated, func(k string) string { return isoEnv[k] }, "fcitx5", isoMods, false, true)
+	gotIso := strings.Join(resIso, ",")
+	if !strings.Contains(gotIso, "GTK_IM_MODULE=fcitx:xim") || !strings.Contains(gotIso, "QT_IM_MODULE=ibus") {
+		t.Fatalf("resolveIMEnv(isolated fallback) = %v", resIso)
+	}
+
+	// Wayland ibus should not force GTK_IM_MODULE=ibus when unset.
+	wlEnv := map[string]string{
+		"WAYLAND_DISPLAY":  "wayland-0",
+		"XDG_SESSION_TYPE": "wayland",
+	}
+	resWL := resolveIMEnv(hostAware, func(k string) string { return wlEnv[k] }, "ibus", map[string]bool{"ibus": true}, false, true)
+	for _, entry := range resWL {
+		if strings.HasPrefix(entry, "GTK_IM_MODULE=") {
+			t.Fatalf("expected GTK_IM_MODULE not forced on pure Wayland ibus, got %v", resWL)
+		}
 	}
 }

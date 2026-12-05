@@ -6,25 +6,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
-	"sort"
 	"time"
 
 	"github.com/apt-local/apt-local/internal/deb"
 )
 
 const (
-	DefaultEnvName  = "default"
-	ModeHostAware   = "host-aware"
-	ModeIsolated    = "isolated"
-	BackendAuto     = "auto"
-	BackendUserNS   = "userns"
-	BackendPRoot    = "proot"
-	BackendPrefix   = "prefix"
-	DefaultArch     = "amd64"
+	LocalEnvName   = "default"
+	RuntimeEnvName = "runtime"
+	ModeHostAware  = "host-aware"
+	ModeIsolated   = "isolated"
+	BackendAuto    = "auto"
+	BackendUserNS  = "userns"
+	BackendPrefix  = "prefix"
+	DefaultArch    = "amd64"
 )
-
-var validEnvName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
 // Paths holds XDG-compliant base directories for apt-local.
 type Paths struct {
@@ -63,10 +59,6 @@ func (p Paths) BinDir() string {
 	return filepath.Join(p.DataDir, "bin")
 }
 
-func (p Paths) LibexecDir(version string) string {
-	return filepath.Join(p.DataDir, "libexec", version)
-}
-
 func (p Paths) EnvsDir() string {
 	return filepath.Join(p.DataDir, "envs")
 }
@@ -79,15 +71,11 @@ func (p Paths) EnvStateDir(name string) string {
 	return filepath.Join(p.StateDir, "envs", name)
 }
 
-func (p Paths) ActiveEnvFile() string {
-	return filepath.Join(p.ConfigDir, "active-env")
-}
-
 func (p Paths) ShimsMapFile() string {
 	return filepath.Join(p.DataDir, "shims.json")
 }
 
-// EnvConfig describes a single apt-local userspace environment.
+// EnvConfig describes one of the two fixed apt-local environments ("default" or "runtime").
 type EnvConfig struct {
 	Name          string    `json:"name"`
 	Mode          string    `json:"mode"`
@@ -183,7 +171,7 @@ func FindGuestLinker(rootfs string) string {
 	return ""
 }
 
-// Manager manages apt-local environments on disk.
+// Manager manages the local ("default") and high-version runtime ("runtime") environments on disk.
 type Manager struct {
 	Paths Paths
 }
@@ -192,41 +180,35 @@ func NewManager(paths Paths) *Manager {
 	return &Manager{Paths: paths}
 }
 
-func ValidateEnvName(name string) error {
-	if !validEnvName.MatchString(name) {
-		return fmt.Errorf("invalid environment name %q: must match %s", name, validEnvName.String())
-	}
-	return nil
-}
-
-func ValidateMode(mode string) error {
-	switch mode {
-	case ModeHostAware, ModeIsolated:
-		return nil
-	default:
-		return fmt.Errorf("invalid mode %q: expected %q or %q", mode, ModeHostAware, ModeIsolated)
-	}
-}
-
 func ValidateBackend(backend string) error {
 	switch backend {
-	case BackendAuto, BackendUserNS, BackendPRoot, BackendPrefix:
+	case BackendAuto, BackendUserNS, BackendPrefix:
 		return nil
 	default:
-		return fmt.Errorf("invalid backend %q: expected auto, userns, proot, or prefix", backend)
+		return fmt.Errorf("invalid backend %q: expected auto, userns, or prefix", backend)
 	}
 }
 
-func (m *Manager) Create(name, mode, distro, backend string) (EnvLayout, error) {
-	if err := ValidateEnvName(name); err != nil {
-		return EnvLayout{}, err
+func (m *Manager) get(name string) (EnvLayout, error) {
+	envFile := filepath.Join(m.Paths.EnvDir(name), "env.json")
+	data, err := os.ReadFile(envFile)
+	if err != nil {
+		return EnvLayout{}, fmt.Errorf("read environment %q: %w", name, err)
 	}
-	if mode == "" {
-		mode = ModeHostAware
+	var cfg EnvConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return EnvLayout{}, fmt.Errorf("parse env.json for %q: %w", name, err)
 	}
-	if err := ValidateMode(mode); err != nil {
-		return EnvLayout{}, err
+	if cfg.Arch == "" {
+		cfg.Arch = DefaultArch
 	}
+	if cfg.Backend == "" || cfg.Backend == "proot" {
+		cfg.Backend = BackendAuto
+	}
+	return m.Paths.Layout(cfg), nil
+}
+
+func (m *Manager) create(name, mode, distro, backend string, isRuntime bool) (EnvLayout, error) {
 	if backend == "" {
 		backend = BackendAuto
 	}
@@ -245,6 +227,7 @@ func (m *Manager) Create(name, mode, distro, backend string) (EnvLayout, error) 
 		Distro:    distro,
 		Arch:      DefaultArch,
 		Backend:   backend,
+		IsRuntime: isRuntime,
 		CreatedAt: time.Now().UTC(),
 	}
 	layout := m.Paths.Layout(cfg)
@@ -262,94 +245,79 @@ func (m *Manager) Create(name, mode, distro, backend string) (EnvLayout, error) 
 	return layout, nil
 }
 
-func (m *Manager) Get(name string) (EnvLayout, error) {
-	if err := ValidateEnvName(name); err != nil {
-		return EnvLayout{}, err
-	}
-	envFile := filepath.Join(m.Paths.EnvDir(name), "env.json")
-	data, err := os.ReadFile(envFile)
-	if err != nil {
-		return EnvLayout{}, fmt.Errorf("read environment %q: %w", name, err)
-	}
-	var cfg EnvConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return EnvLayout{}, fmt.Errorf("parse env.json for %q: %w", name, err)
-	}
-	if cfg.Arch == "" {
-		cfg.Arch = DefaultArch
-	}
-	if cfg.Backend == "" {
-		cfg.Backend = BackendAuto
-	}
-	return m.Paths.Layout(cfg), nil
-}
-
-func (m *Manager) EnsureDefault() (EnvLayout, error) {
-	name := m.ActiveName()
-	layout, err := m.Get(name)
+// EnsureLocal returns the local host-aware environment, creating it if absent.
+func (m *Manager) EnsureLocal() (EnvLayout, error) {
+	layout, err := m.get(LocalEnvName)
 	if err == nil {
 		return layout, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		// If active env is non-default and missing, do not silently recreate it.
-		if name != DefaultEnvName {
-			return EnvLayout{}, err
-		}
-	}
-	if name != DefaultEnvName {
 		return EnvLayout{}, err
 	}
-	return m.Create(DefaultEnvName, ModeHostAware, "", BackendAuto)
+	return m.create(LocalEnvName, ModeHostAware, "", BackendAuto, false)
 }
 
-func (m *Manager) ActiveName() string {
-	if v := os.Getenv("APT_LOCAL_ENV"); v != "" {
-		return v
-	}
-	data, err := os.ReadFile(m.Paths.ActiveEnvFile())
-	if err == nil {
-		if name := string(bytesTrimSpace(data)); name != "" {
-			return name
-		}
-	}
-	return DefaultEnvName
-}
-
-func (m *Manager) SetActive(name string) error {
-	if _, err := m.Get(name); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(m.Paths.ConfigDir, 0o755); err != nil {
-		return fmt.Errorf("create config dir: %w", err)
-	}
-	return os.WriteFile(m.Paths.ActiveEnvFile(), []byte(name+"\n"), 0o644)
-}
-
-func (m *Manager) List() ([]EnvConfig, error) {
-	entries, err := os.ReadDir(m.Paths.EnvsDir())
+// HasRuntime returns the shared runtime environment layout and whether it exists on disk.
+func (m *Manager) HasRuntime() (EnvLayout, bool, error) {
+	layout, err := m.get(RuntimeEnvName)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return EnvLayout{}, false, nil
 		}
-		return nil, fmt.Errorf("list envs dir: %w", err)
+		return EnvLayout{}, false, err
 	}
-	var out []EnvConfig
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		layout, err := m.Get(entry.Name())
-		if err != nil {
-			continue
-		}
-		out = append(out, layout.Config)
+	if layout.Config.Mode != ModeIsolated {
+		return EnvLayout{}, false, fmt.Errorf("runtime environment has unexpected mode %q (expected %q)", layout.Config.Mode, ModeIsolated)
 	}
-	return out, nil
+	return layout, true, nil
+}
+
+// GetRuntime returns the shared high-version GLIBC runtime environment if imported.
+func (m *Manager) GetRuntime() (EnvLayout, error) {
+	layout, ok, err := m.HasRuntime()
+	if err != nil {
+		return EnvLayout{}, err
+	}
+	if !ok {
+		return EnvLayout{}, fmt.Errorf("no shared runtime is installed; import one with 'apt-local runtime import'")
+	}
+	return layout, nil
+}
+
+// EnsureRuntime returns the shared runtime environment, creating it if absent.
+func (m *Manager) EnsureRuntime(distro, backend string) (EnvLayout, error) {
+	layout, err := m.get(RuntimeEnvName)
+	if err == nil {
+		if layout.Config.Mode != ModeIsolated {
+			return EnvLayout{}, fmt.Errorf("environment %q exists with mode=%s (expected isolated)", RuntimeEnvName, layout.Config.Mode)
+		}
+		if backend != "" && backend != BackendAuto && layout.Config.Backend != backend {
+			if err := ValidateBackend(backend); err != nil {
+				return EnvLayout{}, err
+			}
+			layout.Config.Backend = backend
+			_ = m.UpdateConfig(layout.Config)
+		}
+		return layout, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return EnvLayout{}, err
+	}
+	return m.create(RuntimeEnvName, ModeIsolated, distro, backend, true)
+}
+
+// ResolveEnv returns either the shared runtime environment (when useRuntime is true)
+// or the local host-aware environment.
+func (m *Manager) ResolveEnv(useRuntime bool) (EnvLayout, error) {
+	if useRuntime {
+		return m.GetRuntime()
+	}
+	return m.EnsureLocal()
 }
 
 func (m *Manager) UpdateConfig(cfg EnvConfig) error {
-	if err := ValidateEnvName(cfg.Name); err != nil {
-		return err
+	if cfg.Name != LocalEnvName && cfg.Name != RuntimeEnvName {
+		return fmt.Errorf("unsupported environment %q (only %q and %q are supported)", cfg.Name, LocalEnvName, RuntimeEnvName)
 	}
 	envFile := filepath.Join(m.Paths.EnvDir(cfg.Name), "env.json")
 	data, err := json.MarshalIndent(cfg, "", "  ")
@@ -359,78 +327,30 @@ func (m *Manager) UpdateConfig(cfg EnvConfig) error {
 	return os.WriteFile(envFile, append(data, '\n'), 0o644)
 }
 
-// FindCompatibleIsolatedEnv finds an isolated environment (preferring shared runtimes)
-// whose provided GLIBC version satisfies requiredGlibc.
-func (m *Manager) FindCompatibleIsolatedEnv(requiredGlibc string) (EnvLayout, string, bool, error) {
-	envs, err := m.List()
+// FindCompatibleRuntime checks whether the shared high-version runtime is installed and
+// provides a GLIBC version >= requiredGlibc.
+func (m *Manager) FindCompatibleRuntime(requiredGlibc string) (EnvLayout, string, bool, error) {
+	layout, err := m.get(RuntimeEnvName)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return EnvLayout{}, "", false, nil
+		}
 		return EnvLayout{}, "", false, err
 	}
-	type match struct {
-		layout   EnvLayout
-		provided string
-	}
-	var matches []match
-	for _, cfg := range envs {
-		if cfg.Mode != ModeIsolated {
-			continue
-		}
-		layout := m.Paths.Layout(cfg)
-		provided := cfg.ProvidedGlibc
-		if provided == "" {
-			if _, p, pErr := deb.InspectGlibcInRoot(layout.RootFS); pErr == nil {
-				provided = p
-			}
-		}
-		if provided == "" {
-			continue
-		}
-		if requiredGlibc == "" || deb.CompareGlibcTags(provided, requiredGlibc) >= 0 {
-			matches = append(matches, match{layout: layout, provided: provided})
-		}
-	}
-	if len(matches) == 0 {
+	if layout.Config.Mode != ModeIsolated {
 		return EnvLayout{}, "", false, nil
 	}
-	sort.Slice(matches, func(i, j int) bool {
-		// Prefer lowest sufficient GLIBC (minimal version gap), then IsRuntime, then name.
-		if cmp := deb.CompareGlibcTags(matches[i].provided, matches[j].provided); cmp != 0 {
-			return cmp < 0
+	provided := layout.Config.ProvidedGlibc
+	if provided == "" {
+		if _, p, pErr := deb.InspectGlibcInRoot(layout.RootFS); pErr == nil {
+			provided = p
 		}
-		if matches[i].layout.Config.IsRuntime != matches[j].layout.Config.IsRuntime {
-			return matches[i].layout.Config.IsRuntime
-		}
-		return matches[i].layout.Config.Name < matches[j].layout.Config.Name
-	})
-	return matches[0].layout, matches[0].provided, true, nil
-}
-
-func (m *Manager) Delete(name string) error {
-	if err := ValidateEnvName(name); err != nil {
-		return err
 	}
-	envDir := m.Paths.EnvDir(name)
-	if _, err := os.Stat(envDir); errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("environment %q does not exist", name)
+	if provided == "" {
+		return EnvLayout{}, "", false, nil
 	}
-	if err := os.RemoveAll(envDir); err != nil {
-		return fmt.Errorf("remove env dir: %w", err)
+	if requiredGlibc == "" || deb.CompareGlibcTags(provided, requiredGlibc) >= 0 {
+		return layout, provided, true, nil
 	}
-	_ = os.RemoveAll(m.Paths.EnvStateDir(name))
-	if m.ActiveName() == name {
-		_ = os.Remove(m.Paths.ActiveEnvFile())
-	}
-	return nil
-}
-
-func bytesTrimSpace(b []byte) []byte {
-	start := 0
-	for start < len(b) && (b[start] == ' ' || b[start] == '\t' || b[start] == '\r' || b[start] == '\n') {
-		start++
-	}
-	end := len(b)
-	for end > start && (b[end-1] == ' ' || b[end-1] == '\t' || b[end-1] == '\r' || b[end-1] == '\n') {
-		end--
-	}
-	return b[start:end]
+	return EnvLayout{}, "", false, nil
 }

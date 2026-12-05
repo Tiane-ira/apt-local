@@ -8,7 +8,9 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,9 +18,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/apt-local/apt-local/internal/bundle"
 	"github.com/apt-local/apt-local/internal/config"
-	"github.com/apt-local/apt-local/internal/db"
 	"github.com/apt-local/apt-local/internal/deb"
 	aptruntime "github.com/apt-local/apt-local/internal/runtime"
 	"github.com/apt-local/apt-local/internal/shim"
@@ -128,12 +131,6 @@ func TestCLIInstallListRemoveFlow(t *testing.T) {
 		t.Fatalf("unexpected list output:\n%s", listOut)
 	}
 
-	snapPath := filepath.Join(base, "host.snap")
-	runCLI("snapshot", "export", snapPath)
-	if _, err := os.Stat(snapPath); err != nil {
-		t.Fatalf("expected snapshot file: %v", err)
-	}
-
 	runCLI("remove", "demo-cli")
 	binPath := filepath.Join(base, "data", "envs", "default", "rootfs", "usr", "bin", "demo-cli")
 	if _, err := os.Stat(binPath); !os.IsNotExist(err) {
@@ -141,79 +138,7 @@ func TestCLIInstallListRemoveFlow(t *testing.T) {
 	}
 }
 
-func TestCLIBundlePackInspectInstallFlow(t *testing.T) {
-	base := t.TempDir()
-	t.Setenv("APT_LOCAL_CONFIG_DIR", filepath.Join(base, "cfg"))
-	t.Setenv("APT_LOCAL_CACHE_DIR", filepath.Join(base, "cache"))
-	t.Setenv("APT_LOCAL_DATA_DIR", filepath.Join(base, "data"))
-	t.Setenv("APT_LOCAL_STATE_DIR", filepath.Join(base, "state"))
-
-	appBytes := makeTestDebBytes(t, "offline-app", "1.5-1", "", map[string]string{
-		"./usr/bin/offline-app": "#!/bin/sh\necho offline\n",
-	})
-	sumHex := func(b []byte) string {
-		s := sha256.Sum256(b)
-		return hex.EncodeToString(s[:])
-	}
-	pkgIdx := fmt.Sprintf("Package: offline-app\nVersion: 1.5-1\nArchitecture: amd64\nFilename: pool/offline-app_1.5-1_amd64.deb\nSize: %d\nSHA256: %s\n\n",
-		len(appBytes), sumHex(appBytes))
-	var gzBuf bytes.Buffer
-	gw := gzip.NewWriter(&gzBuf)
-	_, _ = gw.Write([]byte(pkgIdx))
-	_ = gw.Close()
-	gzBytes := gzBuf.Bytes()
-	relTxt := fmt.Sprintf("Suite: bookworm\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n", sumHex(gzBytes), len(gzBytes))
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/dists/bookworm/Release":
-			_, _ = w.Write([]byte(relTxt))
-		case "/dists/bookworm/main/binary-amd64/Packages.gz":
-			_, _ = w.Write(gzBytes)
-		case "/pool/offline-app_1.5-1_amd64.deb":
-			_, _ = w.Write(appBytes)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	runCLI := func(args ...string) string {
-		t.Helper()
-		var out bytes.Buffer
-		cmd := buildRootCmd()
-		cmd.SetOut(&out)
-		cmd.SetErr(&out)
-		cmd.SetArgs(args)
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("apt-local %v failed: %v\noutput:\n%s", args, err, out.String())
-		}
-		return out.String()
-	}
-
-	bundlePath := filepath.Join(base, "offline-app.bundle.tar.zst")
-	packOut := runCLI(
-		"bundle", "pack", "offline-app",
-		"--source", fmt.Sprintf("deb [trusted=yes] %s bookworm main", srv.URL),
-		"--allow-unsigned",
-		"-o", bundlePath,
-	)
-	if !strings.Contains(packOut, "Packed 1 packages") {
-		t.Fatalf("unexpected bundle pack output:\n%s", packOut)
-	}
-
-	inspectOut := runCLI("bundle", "inspect", bundlePath)
-	if !strings.Contains(inspectOut, "offline-app 1.5-1") {
-		t.Fatalf("unexpected bundle inspect output:\n%s", inspectOut)
-	}
-
-	installOut := runCLI("bundle", "install", bundlePath)
-	if !strings.Contains(installOut, "Unpacking offline-app (1.5-1)") {
-		t.Fatalf("unexpected bundle install output:\n%s", installOut)
-	}
-}
-
-func TestCLIServiceAndDesktopIntegration(t *testing.T) {
+func TestCLIDesktopIntegration(t *testing.T) {
 	base := t.TempDir()
 	t.Setenv("APT_LOCAL_CONFIG_DIR", filepath.Join(base, "cfg"))
 	t.Setenv("APT_LOCAL_CACHE_DIR", filepath.Join(base, "cache"))
@@ -223,7 +148,6 @@ func TestCLIServiceAndDesktopIntegration(t *testing.T) {
 
 	pkgDeb := makeTestDeb(t, "suite-app", "1.0-1", "", map[string]string{
 		"./usr/bin/suite-app":                  "#!/bin/sh\necho hi\n",
-		"./lib/systemd/system/suite.service":   "[Unit]\nDescription=Suite Daemon\n[Service]\nExecStart=/usr/bin/suite-app --daemon\nRestart=always\n",
 		"./usr/share/applications/suite.desktop": "[Desktop Entry]\nName=Suite\nExec=/usr/bin/suite-app %U\nType=Application\n",
 	})
 
@@ -241,13 +165,8 @@ func TestCLIServiceAndDesktopIntegration(t *testing.T) {
 	}
 
 	out := runCLI("install", pkgDeb)
-	if !strings.Contains(out, "Registered services") || !strings.Contains(out, "Exported desktop entries") {
-		t.Fatalf("expected service & desktop registration in output:\n%s", out)
-	}
-
-	svcList := runCLI("service", "list")
-	if !strings.Contains(svcList, "suite") || !strings.Contains(svcList, "stopped") {
-		t.Fatalf("unexpected service list:\n%s", svcList)
+	if !strings.Contains(out, "Exported desktop entries") {
+		t.Fatalf("expected desktop registration in output:\n%s", out)
 	}
 
 	deskList := runCLI("desktop", "list")
@@ -256,9 +175,6 @@ func TestCLIServiceAndDesktopIntegration(t *testing.T) {
 	}
 
 	runCLI("remove", "suite-app")
-	if svcAfter := runCLI("service", "list"); strings.Contains(svcAfter, "suite") {
-		t.Fatalf("expected service unregistered after remove, got:\n%s", svcAfter)
-	}
 	if deskAfter := runCLI("desktop", "list"); strings.TrimSpace(deskAfter) != "" {
 		t.Fatalf("expected desktop exports cleaned after remove, got:\n%s", deskAfter)
 	}
@@ -359,14 +275,10 @@ func TestCLIUpgradeConffileAutoremovePurge(t *testing.T) {
 		t.Fatalf("expected stale file myapp-old removed on upgrade, err=%v", err)
 	}
 
-	// info / files / env vars
+	// info
 	infoOut, err := runCLI("info", "myapp")
 	if err != nil || !strings.Contains(infoOut, "2.0-1") {
 		t.Fatalf("info myapp = (%q, %v)", infoOut, err)
-	}
-	varsOut, err := runCLI("env", "vars", "--dev")
-	if err != nil || !strings.Contains(varsOut, "PKG_CONFIG_PATH") {
-		t.Fatalf("env vars = (%q, %v)", varsOut, err)
 	}
 
 	// remove preserves conffile; purge removes it completely.
@@ -488,7 +400,7 @@ func makeSyntheticELFWithGlibc(t *testing.T, verdefTag, verneedTag string) []byt
 	return elfBuf.Bytes()
 }
 
-func TestCLIRuntimeImportAutoRouteAndIsolatedSnapshot(t *testing.T) {
+func TestCLIRuntimeImportAndAutoRoute(t *testing.T) {
 	base := t.TempDir()
 	t.Setenv("APT_LOCAL_CONFIG_DIR", filepath.Join(base, "cfg"))
 	t.Setenv("APT_LOCAL_CACHE_DIR", filepath.Join(base, "cache"))
@@ -561,16 +473,10 @@ func TestCLIRuntimeImportAutoRouteAndIsolatedSnapshot(t *testing.T) {
 	}))
 	defer rtSrv.Close()
 
-	emptyDeltaCfg := filepath.Join(base, "empty-delta.list")
-	if err := os.WriteFile(emptyDeltaCfg, []byte("# empty\n"), 0o644); err != nil {
-		t.Fatalf("write empty delta config: %v", err)
-	}
 	rtArchive := filepath.Join(base, "glibc-noble.runtime.tar.zst")
 	if out, err := runCLI(
 		"runtime", "pack", "dash",
 		"--distro", "noble",
-		"--profile", "minimal",
-		"--delta-config", emptyDeltaCfg,
 		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", rtSrv.URL),
 		"--allow-unsigned",
 		"-o", rtArchive,
@@ -579,10 +485,10 @@ func TestCLIRuntimeImportAutoRouteAndIsolatedSnapshot(t *testing.T) {
 	}
 
 	// Loose .deb directories and .deb files must be rejected by runtime import.
-	if _, err := runCLI("runtime", "import", rtDir, "--name", "runtime-noble", "--skip-scripts"); err == nil {
+	if _, err := runCLI("runtime", "import", rtDir, "--skip-scripts"); err == nil {
 		t.Fatalf("expected runtime import to reject deb directory")
 	}
-	if _, err := runCLI("runtime", "import", libcLoosePath, "--name", "runtime-noble", "--skip-scripts"); err == nil {
+	if _, err := runCLI("runtime", "import", libcLoosePath, "--skip-scripts"); err == nil {
 		t.Fatalf("expected runtime import to reject loose .deb file")
 	}
 
@@ -596,7 +502,7 @@ func TestCLIRuntimeImportAutoRouteAndIsolatedSnapshot(t *testing.T) {
 	}
 
 	// Import shared high-version GLIBC runtime archive.
-	impOut, err := runCLI("runtime", "import", rtArchive, "--name", "runtime-noble", "--skip-scripts")
+	impOut, err := runCLI("runtime", "import", rtArchive, "--skip-scripts")
 	if err != nil {
 		t.Fatalf("runtime import failed: %v\n%s", err, impOut)
 	}
@@ -608,46 +514,29 @@ func TestCLIRuntimeImportAutoRouteAndIsolatedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runtime list failed: %v\n%s", err, rtList)
 	}
-	if !strings.Contains(rtList, "runtime-noble") || !strings.Contains(rtList, "GLIBC_2.39") {
+	if !strings.Contains(rtList, config.RuntimeEnvName) || !strings.Contains(rtList, "GLIBC_2.39") {
 		t.Fatalf("unexpected runtime list:\n%s", rtList)
 	}
 
-	// Verify snapshot export --env runtime-noble exports runtime's GLIBC_2.39 and isolated packages only.
-	rtSnap := filepath.Join(base, "runtime.snap")
-	snapOut, err := runCLI("snapshot", "export", "--env", "runtime-noble", rtSnap)
-	if err != nil {
-		t.Fatalf("snapshot export failed: %v\n%s", err, snapOut)
-	}
-	loadedSnap, snapPkgs, err := db.LoadSnapshot(rtSnap)
-	if err != nil {
-		t.Fatalf("LoadSnapshot: %v", err)
-	}
-	if loadedSnap.HostGlibc != "GLIBC_2.39" {
-		t.Fatalf("snapshot HostGlibc = %q, want GLIBC_2.39", loadedSnap.HostGlibc)
-	}
-	if _, ok := snapPkgs["libc6"]; !ok {
-		t.Fatalf("expected libc6 in isolated runtime snapshot, got %v", snapPkgs)
-	}
-
-	// Verify FindCompatibleIsolatedEnv selects runtime-noble for GLIBC_2.34 and rejects GLIBC_2.99.
+	// Verify FindCompatibleRuntime selects runtime for GLIBC_2.34 and rejects GLIBC_2.99.
 	mgr, err := newEnvManager()
 	if err != nil {
 		t.Fatalf("newEnvManager: %v", err)
 	}
-	if _, _, found, err := mgr.FindCompatibleIsolatedEnv("GLIBC_2.99"); err != nil || found {
+	if _, _, found, err := mgr.FindCompatibleRuntime("GLIBC_2.99"); err != nil || found {
 		t.Fatalf("expected no runtime for GLIBC_2.99, got found=%v err=%v", found, err)
 	}
 
-	// Verify installing modern-tool WITHOUT --env automatically routes to runtime-noble and binds shim.
+	// Verify installing modern-tool WITHOUT --runtime automatically routes to runtime and binds shim.
 	autoOut, err := runCLI("install", "--skip-scripts", appDeb)
 	if err != nil {
 		t.Fatalf("auto-routed install failed: %v\n%s", err, autoOut)
 	}
-	if !strings.Contains(autoOut, `routing install to shared isolated runtime "runtime-noble"`) {
+	if !strings.Contains(autoOut, `routing install to shared runtime "runtime"`) {
 		t.Fatalf("expected auto-routing message, got:\n%s", autoOut)
 	}
-	if bound := shim.LookupBinding(mgr.Paths.ShimsMapFile(), "modern-tool"); bound != "runtime-noble" {
-		t.Fatalf("LookupBinding(modern-tool) = %q, want runtime-noble", bound)
+	if bound := shim.LookupBinding(mgr.Paths.ShimsMapFile(), "modern-tool"); bound != config.RuntimeEnvName {
+		t.Fatalf("LookupBinding(modern-tool) = %q, want %s", bound, config.RuntimeEnvName)
 	}
 
 	// Compatible older package (GLIBC_2.28 <= host GLIBC_2.30) must stay on host-aware "default".
@@ -663,20 +552,20 @@ func TestCLIRuntimeImportAutoRouteAndIsolatedSnapshot(t *testing.T) {
 		t.Fatalf("expected legacy-tool installed into default host-aware env, got:\n%s", legOut)
 	}
 
-	// Verify resolveCommandEnvLayout routes modern-tool from active "default" to "runtime-noble",
+	// Verify resolveCommandEnvLayout routes modern-tool from "default" to "runtime",
 	// while legacy-tool remains in "default".
-	_, resolvedLayout, err := resolveCommandEnvLayout("", "modern-tool", true)
+	_, resolvedLayout, err := resolveCommandEnvLayout(false, "modern-tool", true)
 	if err != nil {
 		t.Fatalf("resolveCommandEnvLayout(modern-tool): %v", err)
 	}
-	if resolvedLayout.Config.Name != "runtime-noble" || resolvedLayout.Config.Mode != config.ModeIsolated {
-		t.Fatalf("expected routed layout runtime-noble (isolated), got %+v", resolvedLayout.Config)
+	if resolvedLayout.Config.Name != config.RuntimeEnvName || resolvedLayout.Config.Mode != config.ModeIsolated {
+		t.Fatalf("expected routed layout runtime (isolated), got %+v", resolvedLayout.Config)
 	}
-	_, legacyLayout, err := resolveCommandEnvLayout("", "legacy-tool", true)
+	_, legacyLayout, err := resolveCommandEnvLayout(false, "legacy-tool", true)
 	if err != nil {
 		t.Fatalf("resolveCommandEnvLayout(legacy-tool): %v", err)
 	}
-	if legacyLayout.Config.Name != "default" {
+	if legacyLayout.Config.Name != config.LocalEnvName {
 		t.Fatalf("expected legacy-tool on default, got %+v", legacyLayout.Config)
 	}
 }
@@ -802,16 +691,10 @@ func TestCLIRuntimeDeltaPackImportAndSelectiveExpose(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	emptyDeltaCfg := filepath.Join(base, "empty-delta.list")
-	if err := os.WriteFile(emptyDeltaCfg, []byte("# empty\n"), 0o644); err != nil {
-		t.Fatalf("write empty delta config: %v", err)
-	}
 	baseRT := filepath.Join(base, "glibc-noble.runtime.tar.zst")
 	if out, err := runCLI(
 		"runtime", "pack", "dash", "libssl3t64",
 		"--distro", "noble",
-		"--profile", "minimal",
-		"--delta-config", emptyDeltaCfg,
 		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
 		"--allow-unsigned",
 		"-o", baseRT,
@@ -828,7 +711,6 @@ func TestCLIRuntimeDeltaPackImportAndSelectiveExpose(t *testing.T) {
 	packOut, err := runCLI(
 		"runtime", "pack",
 		"--against", baseRT,
-		"--delta-config", emptyDeltaCfg,
 		"--expose-shim", "pytool",
 		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
 		"--allow-unsigned",
@@ -886,19 +768,18 @@ func TestCLIRuntimeDeltaPackImportAndSelectiveExpose(t *testing.T) {
 		t.Fatalf("expected pyhelper still NOT exposed, err=%v", err)
 	}
 
-	// Manual apt-local install --env runtime-noble ./manual.deb must still work normally.
+	// Manual apt-local install --runtime ./manual.deb must still work normally.
 	manualDeb := makeTestDeb(t, "manual-dep", "1.0-1", "libc6 (>= 2.34)", map[string]string{
 		"./usr/bin/manual-dep": "#!/bin/sh\necho manual\n",
 	})
-	if out, err := runCLI("install", "--env", "runtime-noble", "--skip-scripts", manualDeb); err != nil {
-		t.Fatalf("manual install into runtime-noble failed: %v\n%s", err, out)
+	if out, err := runCLI("install", "--runtime", "--skip-scripts", manualDeb); err != nil {
+		t.Fatalf("manual install into runtime failed: %v\n%s", err, out)
 	}
 
 	// Requiring locked libc6 >= 2.40 must fail with full rebuild hint.
 	_, err = runCLI(
 		"runtime", "pack",
 		"--against", baseRT,
-		"--delta-config", emptyDeltaCfg,
 		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
 		"--allow-unsigned",
 		"-o", filepath.Join(base, "bad.runtime-delta.tar.zst"),
@@ -987,26 +868,48 @@ func TestCLIRuntimeConfigFullAndDeltaPackWithoutAgainst(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	defCfg := filepath.Join(base, "runtime-default.list")
-	emptyDeltaCfg := filepath.Join(base, "runtime-delta-empty.list")
-	deltaCfg := filepath.Join(base, "runtime-delta.list")
+	cfgDir := filepath.Join(base, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	defCfg := filepath.Join(cfgDir, "runtime-default.list")
+	deltaCfg := filepath.Join(cfgDir, "runtime-delta.list")
 	if err := os.WriteFile(defCfg, []byte("libc6\ndash\n"), 0o644); err != nil {
 		t.Fatalf("write defCfg: %v", err)
 	}
-	if err := os.WriteFile(emptyDeltaCfg, []byte("# empty\n"), 0o644); err != nil {
-		t.Fatalf("write emptyDeltaCfg: %v", err)
+	if err := os.WriteFile(deltaCfg, []byte("# empty\n"), 0o644); err != nil {
+		t.Fatalf("write deltaCfg: %v", err)
 	}
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(base); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// 1) Import base runtime (default config only).
+	baseOnly := filepath.Join(base, "base.runtime.tar.zst")
+	if out, err := runCLI(
+		"runtime", "pack",
+		"--distro", "noble",
+		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
+		"--allow-unsigned",
+		"-o", baseOnly,
+	); err != nil {
+		t.Fatalf("base runtime pack failed: %v\n%s", err, out)
+	}
+	if out, err := runCLI("runtime", "import", baseOnly, "--skip-scripts"); err != nil {
+		t.Fatalf("import baseOnly failed: %v\n%s", err, out)
+	}
+
+	// 2) Add extratool to config/runtime-delta.list: full pack packs all 4, --delta packs only extratool+libextra1.
 	if err := os.WriteFile(deltaCfg, []byte("extratool\n[expose_shims]\nextratool\n"), 0o644); err != nil {
 		t.Fatalf("write deltaCfg: %v", err)
 	}
 
-	// 1) Full pack combining default + delta configs must pack all 4 packages.
 	fullCombined := filepath.Join(base, "combined.runtime.tar.zst")
 	if out, err := runCLI(
 		"runtime", "pack",
 		"--distro", "noble",
-		"--config", defCfg,
-		"--delta-config", deltaCfg,
 		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
 		"--allow-unsigned",
 		"-o", fullCombined,
@@ -1021,30 +924,11 @@ func TestCLIRuntimeConfigFullAndDeltaPackWithoutAgainst(t *testing.T) {
 		t.Fatalf("expected 4 packages in combined full runtime, got %+v", fullM.Packages)
 	}
 
-	// 2) Import base runtime (default config only), then pack --delta WITHOUT --against and import it incrementally.
-	baseOnly := filepath.Join(base, "base.runtime.tar.zst")
-	if out, err := runCLI(
-		"runtime", "pack",
-		"--distro", "noble",
-		"--config", defCfg,
-		"--delta-config", emptyDeltaCfg,
-		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
-		"--allow-unsigned",
-		"-o", baseOnly,
-	); err != nil {
-		t.Fatalf("base runtime pack failed: %v\n%s", err, out)
-	}
-	if out, err := runCLI("runtime", "import", baseOnly, "--skip-scripts"); err != nil {
-		t.Fatalf("import baseOnly failed: %v\n%s", err, out)
-	}
-
 	deltaOnly := filepath.Join(base, "extra.runtime-delta.tar.zst")
 	deltaOut, err := runCLI(
 		"runtime", "pack",
 		"--delta",
 		"--distro", "noble",
-		"--config", defCfg,
-		"--delta-config", deltaCfg,
 		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
 		"--allow-unsigned",
 		"-o", deltaOnly,
@@ -1070,5 +954,515 @@ func TestCLIRuntimeConfigFullAndDeltaPackWithoutAgainst(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(binDir, "extrahelper")); !os.IsNotExist(err) {
 		t.Fatalf("expected extrahelper NOT exposed, err=%v", err)
+	}
+}
+
+func TestCLIRuntimeExplicitConfigPackAndConsistentImportChecksOverwrite(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("APT_LOCAL_CONFIG_DIR", filepath.Join(base, "cfg"))
+	t.Setenv("APT_LOCAL_CACHE_DIR", filepath.Join(base, "cache"))
+	t.Setenv("APT_LOCAL_DATA_DIR", filepath.Join(base, "data"))
+	t.Setenv("APT_LOCAL_STATE_DIR", filepath.Join(base, "state"))
+
+	runCLI := func(args ...string) (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := buildRootCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	libc239 := makeTestDebBytes(t, "libc6", "2.39-0ubuntu8", "", map[string]string{
+		"./lib/x86_64-linux-gnu/libc.so.6": string(makeSyntheticELFWithGlibc(t, "GLIBC_2.39", "")),
+		"./lib64/ld-linux-x86-64.so.2":     "linker",
+	})
+	libc235 := makeTestDebBytes(t, "libc6", "2.35-0ubuntu3", "", map[string]string{
+		"./lib/x86_64-linux-gnu/libc.so.6": string(makeSyntheticELFWithGlibc(t, "GLIBC_2.35", "")),
+		"./lib64/ld-linux-x86-64.so.2":     "linker",
+	})
+	dashDeb := makeTestDebBytes(t, "dash", "0.5.12-6", "libc6 (>= 2.34)", map[string]string{
+		"./bin/sh": "#!/bin/sh\n",
+	})
+	libSharedV1 := makeTestDebBytes(t, "libshared1", "1.0-1", "libc6 (>= 2.34)", map[string]string{
+		"./usr/lib/x86_64-linux-gnu/libshared.so.1": "v1",
+		"./usr/share/libshared/old-only.txt":        "stale-v1",
+	})
+	libSharedV1Patched := makeTestDebBytes(t, "libshared1", "1.0-1", "libc6 (>= 2.34)", map[string]string{
+		"./usr/lib/x86_64-linux-gnu/libshared.so.1": "v1-repacked",
+	})
+	libSharedV2 := makeTestDebBytes(t, "libshared1", "2.0-1", "libc6 (>= 2.34)", map[string]string{
+		"./usr/lib/x86_64-linux-gnu/libshared.so.1": "v2",
+	})
+	deltaToolV1 := makeTestDebBytes(t, "deltatool", "1.0-1", "libshared1, dash", map[string]string{
+		"./usr/bin/deltatool": "#!/bin/sh\necho v1\n",
+	})
+
+	sumHex := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	makeRepoServer := func(suite string, items []struct {
+		stanza string
+		path   string
+		data   []byte
+	}) *httptest.Server {
+		var idxTxt strings.Builder
+		byPath := make(map[string][]byte, len(items))
+		for _, it := range items {
+			idxTxt.WriteString(it.stanza)
+			idxTxt.WriteString(fmt.Sprintf("Filename: %s\nSize: %d\nSHA256: %s\n\n", strings.TrimPrefix(it.path, "/"), len(it.data), sumHex(it.data)))
+			byPath[it.path] = it.data
+		}
+		var gzBuf bytes.Buffer
+		gw := gzip.NewWriter(&gzBuf)
+		_, _ = gw.Write([]byte(idxTxt.String()))
+		_ = gw.Close()
+		gzBytes := gzBuf.Bytes()
+		relTxt := fmt.Sprintf("Suite: %s\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n", suite, sumHex(gzBytes), len(gzBytes))
+
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/dists/" + suite + "/Release":
+				_, _ = w.Write([]byte(relTxt))
+			case "/dists/" + suite + "/main/binary-amd64/Packages.gz":
+				_, _ = w.Write(gzBytes)
+			default:
+				if body, ok := byPath[r.URL.Path]; ok {
+					_, _ = w.Write(body)
+					return
+				}
+				http.NotFound(w, r)
+			}
+		}))
+	}
+
+	repoState := "v1"
+	var srv1 *httptest.Server
+	{
+		srv1 = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var items []struct {
+				stanza string
+				path   string
+				data   []byte
+			}
+			switch repoState {
+			case "v1":
+				items = []struct {
+					stanza string
+					path   string
+					data   []byte
+				}{
+					{"Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\n", "/pool/libc6.deb", libc239},
+					{"Package: dash\nVersion: 0.5.12-6\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\n", "/pool/dash.deb", dashDeb},
+					{"Package: libshared1\nVersion: 1.0-1\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\n", "/pool/libshared.deb", libSharedV1},
+					{"Package: deltatool\nVersion: 1.0-1\nArchitecture: amd64\nDepends: libshared1, dash\n", "/pool/deltatool.deb", deltaToolV1},
+				}
+			case "v1-repack":
+				items = []struct {
+					stanza string
+					path   string
+					data   []byte
+				}{
+					{"Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\n", "/pool/libc6.deb", libc239},
+					{"Package: dash\nVersion: 0.5.12-6\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\n", "/pool/dash.deb", dashDeb},
+					{"Package: libshared1\nVersion: 1.0-1\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\n", "/pool/libshared.deb", libSharedV1Patched},
+					{"Package: deltatool\nVersion: 1.0-1\nArchitecture: amd64\nDepends: libshared1, dash\n", "/pool/deltatool.deb", deltaToolV1},
+				}
+			case "v2":
+				items = []struct {
+					stanza string
+					path   string
+					data   []byte
+				}{
+					{"Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\n", "/pool/libc6.deb", libc239},
+					{"Package: dash\nVersion: 0.5.12-6\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\n", "/pool/dash.deb", dashDeb},
+					{"Package: libshared1\nVersion: 2.0-1\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\n", "/pool/libshared.deb", libSharedV2},
+					{"Package: deltatool\nVersion: 1.0-1\nArchitecture: amd64\nDepends: libshared1, dash\n", "/pool/deltatool.deb", deltaToolV1},
+				}
+			}
+			makeRepoServer("noble", items).Config.Handler.ServeHTTP(w, r)
+		}))
+	}
+	defer srv1.Close()
+
+	jammySrv := makeRepoServer("jammy", []struct {
+		stanza string
+		path   string
+		data   []byte
+	}{
+		{"Package: libc6\nVersion: 2.35-0ubuntu3\nArchitecture: amd64\n", "/pool/libc6.deb", libc235},
+		{"Package: dash\nVersion: 0.5.12-6\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\n", "/pool/dash.deb", dashDeb},
+	})
+	defer jammySrv.Close()
+
+	baseCfg := filepath.Join(base, "my-base.list")
+	deltaCfg := filepath.Join(base, "my-delta.list")
+	if err := os.WriteFile(baseCfg, []byte("libc6\ndash\nlibshared1\n"), 0o644); err != nil {
+		t.Fatalf("write baseCfg: %v", err)
+	}
+	if err := os.WriteFile(deltaCfg, []byte("deltatool\n[expose_shims]\ndeltatool\n"), 0o644); err != nil {
+		t.Fatalf("write deltaCfg: %v", err)
+	}
+
+	// 1. Pack full & delta using explicit short flags (-d, -b, -c, -s, -U, -o, -D).
+	fullV1 := filepath.Join(base, "full-v1.runtime.tar.zst")
+	if out, err := runCLI(
+		"runtime", "pack",
+		"-d", "noble",
+		"-b", baseCfg,
+		"-c", deltaCfg,
+		"-s", fmt.Sprintf("deb [trusted=yes] %s noble main", srv1.URL),
+		"-U",
+		"-o", fullV1,
+	); err != nil {
+		t.Fatalf("full pack v1 failed: %v\n%s", err, out)
+	}
+	fullV1M, err := bundle.Inspect(fullV1)
+	if err != nil || len(fullV1M.Packages) != 4 {
+		t.Fatalf("expected 4 packages in fullV1, got (%+v, %v)", fullV1M.Packages, err)
+	}
+
+	deltaV1 := filepath.Join(base, "delta-v1.runtime-delta.tar.zst")
+	if out, err := runCLI(
+		"runtime", "pack",
+		"-D",
+		"-d", "noble",
+		"-b", baseCfg,
+		"-c", deltaCfg,
+		"-s", fmt.Sprintf("deb [trusted=yes] %s noble main", srv1.URL),
+		"-U",
+		"-o", deltaV1,
+	); err != nil {
+		t.Fatalf("delta pack v1 failed: %v\n%s", err, out)
+	}
+	deltaV1M, err := bundle.Inspect(deltaV1)
+	if err != nil || len(deltaV1M.Packages) != 1 || deltaV1M.Packages[0].Package != "deltatool" {
+		t.Fatalf("expected only deltatool in deltaV1, got (%+v, %v)", deltaV1M.Packages, err)
+	}
+
+	// 2. Check: delta import before full runtime must fail and not create runtime dir.
+	if _, err := runCLI("runtime", "import", deltaV1, "--skip-scripts"); err == nil {
+		t.Fatalf("expected delta import before base runtime to fail")
+	}
+	if _, err := os.Stat(filepath.Join(base, "data", "envs", "runtime")); !os.IsNotExist(err) {
+		t.Fatalf("expected no leftover runtime env dir on failed import, err=%v", err)
+	}
+
+	// 3. Check: invalid format_version / arch / empty archive must fail cleanly.
+	rewriteArchiveManifest := func(srcArchive, dstArchive string, mutate func(m *bundle.Manifest)) {
+		t.Helper()
+		sf, err := os.Open(srcArchive)
+		if err != nil {
+			t.Fatalf("open %s: %v", srcArchive, err)
+		}
+		defer sf.Close()
+		zr, err := zstd.NewReader(sf)
+		if err != nil {
+			t.Fatalf("zstd reader: %v", err)
+		}
+		defer zr.Close()
+
+		df, err := os.OpenFile(dstArchive, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			t.Fatalf("create %s: %v", dstArchive, err)
+		}
+		zw, err := zstd.NewWriter(df)
+		if err != nil {
+			t.Fatalf("zstd writer: %v", err)
+		}
+		tr := tar.NewReader(zr)
+		tw := tar.NewWriter(zw)
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("tar next: %v", err)
+			}
+			data, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatalf("read tar entry %s: %v", hdr.Name, err)
+			}
+			if hdr.Name == "manifest.json" {
+				var m bundle.Manifest
+				if err := json.Unmarshal(data, &m); err != nil {
+					t.Fatalf("unmarshal manifest: %v", err)
+				}
+				mutate(&m)
+				data, err = json.MarshalIndent(m, "", "  ")
+				if err != nil {
+					t.Fatalf("marshal manifest: %v", err)
+				}
+			}
+			newHdr := *hdr
+			newHdr.Size = int64(len(data))
+			if err := tw.WriteHeader(&newHdr); err != nil {
+				t.Fatalf("write header: %v", err)
+			}
+			if _, err := tw.Write(data); err != nil {
+				t.Fatalf("write body: %v", err)
+			}
+		}
+		_ = tw.Close()
+		_ = zw.Close()
+		_ = df.Close()
+	}
+
+	badFormat := filepath.Join(base, "bad-format.runtime.tar.zst")
+	rewriteArchiveManifest(fullV1, badFormat, func(m *bundle.Manifest) {
+		m.FormatVersion = 99
+	})
+	if _, err := runCLI("runtime", "import", badFormat, "--skip-scripts"); err == nil || !strings.Contains(err.Error(), "format_version") {
+		t.Fatalf("expected format_version check error, got: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "data", "envs", "runtime")); !os.IsNotExist(err) {
+		t.Fatalf("expected no leftover runtime env dir on bad format_version, err=%v", err)
+	}
+
+	badArch := filepath.Join(base, "bad-arch.runtime.tar.zst")
+	rewriteArchiveManifest(fullV1, badArch, func(m *bundle.Manifest) {
+		m.Arch = "arm64"
+	})
+	if _, err := runCLI("runtime", "import", badArch, "--skip-scripts"); err == nil || !strings.Contains(err.Error(), "architecture") {
+		t.Fatalf("expected architecture check error, got: %v", err)
+	}
+
+	// 4. Import fullV1 and install a separate manual app into runtime.
+	if out, err := runCLI("runtime", "import", fullV1, "--skip-scripts"); err != nil {
+		t.Fatalf("import fullV1 failed: %v\n%s", err, out)
+	}
+	manualDeb := makeTestDeb(t, "manual-keep", "1.0-1", "libc6 (>= 2.34)", map[string]string{
+		"./usr/bin/manual-keep": "#!/bin/sh\necho keep\n",
+	})
+	if out, err := runCLI("install", "-r", "-s", manualDeb); err != nil {
+		t.Fatalf("install manual-keep failed: %v\n%s", err, out)
+	}
+
+	// 5. Check: importing a jammy full runtime over noble runtime must fail distro & GLIBC downgrade checks unless --force-abi.
+	jammyFull := filepath.Join(base, "jammy.runtime.tar.zst")
+	if out, err := runCLI(
+		"runtime", "pack",
+		"--distro", "jammy",
+		"--base-config", baseCfg,
+		"--delta-config", filepath.Join(base, "missing-delta-fallback"), // use embedded? no, let's pass an empty delta
+		"--source", fmt.Sprintf("deb [trusted=yes] %s jammy main", jammySrv.URL),
+		"--allow-unsigned",
+		"-o", jammyFull,
+	); err == nil {
+		t.Fatalf("expected nonexistent --delta-config error, got:\n%s", out)
+	}
+	emptyDelta := filepath.Join(base, "empty-delta.list")
+	_ = os.WriteFile(emptyDelta, []byte("# empty\n"), 0o644)
+	if out, err := runCLI(
+		"runtime", "pack",
+		"--distro", "jammy",
+		"--base-config", baseCfg,
+		"--delta-config", emptyDelta,
+		"--source", fmt.Sprintf("deb [trusted=yes] %s jammy main", jammySrv.URL),
+		"--allow-unsigned",
+		"-o", jammyFull,
+	); err != nil {
+		t.Fatalf("pack jammyFull failed: %v\n%s", err, out)
+	}
+	if _, err := runCLI("runtime", "import", jammyFull, "--skip-scripts"); err == nil || !strings.Contains(err.Error(), "distro") {
+		t.Fatalf("expected distro mismatch error on full re-import, got: %v", err)
+	}
+
+	// 6. Repack full runtime with same version libshared1 (updated content, removed old-only.txt) -> re-importing full runtime must overwrite same-version package AND keep manual-keep.
+	repoState = "v1-repack"
+	fullRepack := filepath.Join(base, "full-repack.runtime.tar.zst")
+	if out, err := runCLI(
+		"runtime", "pack",
+		"--distro", "noble",
+		"--base-config", baseCfg,
+		"--delta-config", deltaCfg,
+		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv1.URL),
+		"--allow-unsigned",
+		"-o", fullRepack,
+	); err != nil {
+		t.Fatalf("pack fullRepack failed: %v\n%s", err, out)
+	}
+	reimpOut, err := runCLI("runtime", "import", fullRepack, "--skip-scripts")
+	if err != nil {
+		t.Fatalf("re-import fullRepack failed: %v\n%s", err, reimpOut)
+	}
+	if !strings.Contains(reimpOut, "Reinstalling libshared1 (1.0-1)") {
+		t.Fatalf("expected same-version overwrite message in full re-import, got:\n%s", reimpOut)
+	}
+	rtRoot := filepath.Join(base, "data", "envs", "runtime", "rootfs")
+	gotSo, _ := os.ReadFile(filepath.Join(rtRoot, "usr", "lib", "x86_64-linux-gnu", "libshared.so.1"))
+	if string(gotSo) != "v1-repacked" {
+		t.Fatalf("expected libshared.so.1 overwritten to 'v1-repacked', got %q", string(gotSo))
+	}
+	if _, err := os.Stat(filepath.Join(rtRoot, "usr", "share", "libshared", "old-only.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale file old-only.txt removed on full overwrite, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rtRoot, "usr", "bin", "manual-keep")); err != nil {
+		t.Fatalf("expected manual-keep preserved on full re-import: %v", err)
+	}
+
+	// 7. Delta pack upgrading libshared1 (2.0-1) + deltatool (1.0-1) -> delta import overwrites both libshared1 (upgrade) and deltatool (same version).
+	repoState = "v2"
+	if err := os.WriteFile(deltaCfg, []byte("libshared1\ndeltatool\n[expose_shims]\ndeltatool\n"), 0o644); err != nil {
+		t.Fatalf("update deltaCfg: %v", err)
+	}
+	deltaV2 := filepath.Join(base, "delta-v2.runtime-delta.tar.zst")
+	if out, err := runCLI(
+		"runtime", "pack",
+		"-a", fullRepack,
+		"-b", baseCfg,
+		"-c", deltaCfg,
+		"-s", fmt.Sprintf("deb [trusted=yes] %s noble main", srv1.URL),
+		"-U",
+		"-o", deltaV2,
+	); err != nil {
+		t.Fatalf("pack deltaV2 failed: %v\n%s", err, out)
+	}
+	deltaImpOut, err := runCLI("runtime", "import", deltaV2, "-E", "-s")
+	if err != nil {
+		t.Fatalf("import deltaV2 failed: %v\n%s", err, deltaImpOut)
+	}
+	if !strings.Contains(deltaImpOut, "Upgrading libshared1 (1.0-1 -> 2.0-1)") {
+		t.Fatalf("expected libshared1 upgrade in delta import, got:\n%s", deltaImpOut)
+	}
+	gotSo2, _ := os.ReadFile(filepath.Join(rtRoot, "usr", "lib", "x86_64-linux-gnu", "libshared.so.1"))
+	if string(gotSo2) != "v2" {
+		t.Fatalf("expected libshared.so.1 overwritten to 'v2' by delta, got %q", string(gotSo2))
+	}
+	if _, err := os.Lstat(filepath.Join(base, "data", "bin", "deltatool")); err != nil {
+		t.Fatalf("expected deltatool shim exposed: %v", err)
+	}
+}
+
+func TestCLIRuntimeAutoDiscoverDefaultArchivesAndConfig(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("APT_LOCAL_CONFIG_DIR", filepath.Join(base, "cfg"))
+	t.Setenv("APT_LOCAL_CACHE_DIR", filepath.Join(base, "cache"))
+	t.Setenv("APT_LOCAL_DATA_DIR", filepath.Join(base, "data"))
+	t.Setenv("APT_LOCAL_STATE_DIR", filepath.Join(base, "state"))
+
+	runCLI := func(args ...string) (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := buildRootCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	libc239 := makeTestDebBytes(t, "libc6", "2.39-0ubuntu8", "", map[string]string{
+		"./lib/x86_64-linux-gnu/libc.so.6": string(makeSyntheticELFWithGlibc(t, "GLIBC_2.39", "")),
+		"./lib64/ld-linux-x86-64.so.2":     "linker",
+	})
+	dashDeb := makeTestDebBytes(t, "dash", "0.5.12-6", "libc6 (>= 2.34)", map[string]string{
+		"./bin/sh": "#!/bin/sh\n",
+	})
+	toolDeb := makeTestDebBytes(t, "qtool", "1.0-1", "dash", map[string]string{
+		"./usr/bin/qtool": "#!/bin/sh\necho qtool\n",
+	})
+
+	sumHex := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	var idxTxt strings.Builder
+	for _, item := range []struct {
+		stanza string
+		data   []byte
+	}{
+		{"Package: libc6\nVersion: 2.39-0ubuntu8\nArchitecture: amd64\nFilename: pool/libc6.deb\n", libc239},
+		{"Package: dash\nVersion: 0.5.12-6\nArchitecture: amd64\nDepends: libc6 (>= 2.34)\nFilename: pool/dash.deb\n", dashDeb},
+		{"Package: qtool\nVersion: 1.0-1\nArchitecture: amd64\nDepends: dash\nFilename: pool/qtool.deb\n", toolDeb},
+	} {
+		idxTxt.WriteString(item.stanza)
+		idxTxt.WriteString(fmt.Sprintf("Size: %d\nSHA256: %s\n\n", len(item.data), sumHex(item.data)))
+	}
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(idxTxt.String()))
+	_ = gw.Close()
+	gzBytes := gzBuf.Bytes()
+	relTxt := fmt.Sprintf("Suite: noble\nSHA256:\n %s %d main/binary-amd64/Packages.gz\n", sumHex(gzBytes), len(gzBytes))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dists/noble/Release":
+			_, _ = w.Write([]byte(relTxt))
+		case "/dists/noble/main/binary-amd64/Packages.gz":
+			_, _ = w.Write(gzBytes)
+		case "/pool/libc6.deb":
+			_, _ = w.Write(libc239)
+		case "/pool/dash.deb":
+			_, _ = w.Write(dashDeb)
+		case "/pool/qtool.deb":
+			_, _ = w.Write(toolDeb)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	workDir := filepath.Join(base, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("mkdir workDir: %v", err)
+	}
+	// Put runtime-default.list and runtime-delta.list directly in CWD (fallback discovery without config/ subdir).
+	if err := os.WriteFile(filepath.Join(workDir, "runtime-default.list"), []byte("libc6\ndash\n"), 0o644); err != nil {
+		t.Fatalf("write runtime-default.list: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "runtime-delta.list"), []byte("qtool\n[expose_shims]\nqtool\n"), 0o644); err != nil {
+		t.Fatalf("write runtime-delta.list: %v", err)
+	}
+
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatalf("Chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// Pack full & delta using default config discovery and default output filenames (no -b/-c/-o).
+	if out, err := runCLI("runtime", "pack", "-s", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL), "-U"); err != nil {
+		t.Fatalf("default full pack failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "glibc-noble.runtime.tar.zst")); err != nil {
+		t.Fatalf("expected default glibc-noble.runtime.tar.zst: %v", err)
+	}
+	if out, err := runCLI("runtime", "pack", "-D", "-s", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL), "-U"); err != nil {
+		t.Fatalf("default delta pack failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "glibc-noble.runtime-delta.tar.zst")); err != nil {
+		t.Fatalf("expected default glibc-noble.runtime-delta.tar.zst: %v", err)
+	}
+
+	// Passing -D with a full archive explicitly must fail check.
+	if _, err := runCLI("runtime", "import", "glibc-noble.runtime.tar.zst", "-D", "-s"); err == nil {
+		t.Fatalf("expected -D with full archive to fail")
+	}
+
+	// Default import (no archive arg) when runtime absent auto-picks the full .runtime.tar.zst!
+	impOut, err := runCLI("runtime", "import", "-s")
+	if err != nil {
+		t.Fatalf("default full import failed: %v\n%s", err, impOut)
+	}
+	if !strings.Contains(impOut, "Auto-selected runtime archive:") || !strings.Contains(impOut, "glibc-noble.runtime.tar.zst") {
+		t.Fatalf("expected auto-selection of glibc-noble.runtime.tar.zst, got:\n%s", impOut)
+	}
+
+	// Default delta import (`runtime import -D`) auto-picks *.runtime-delta.tar.zst and exposes manifest shim with -E!
+	deltaOut, err := runCLI("runtime", "import", "-D", "-E", "-s")
+	if err != nil {
+		t.Fatalf("default delta import -D failed: %v\n%s", err, deltaOut)
+	}
+	if !strings.Contains(deltaOut, "glibc-noble.runtime-delta.tar.zst") || !strings.Contains(deltaOut, "Reinstalling qtool") {
+		t.Fatalf("expected auto-selection & overwrite of qtool, got:\n%s", deltaOut)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "data", "bin", "qtool")); err != nil {
+		t.Fatalf("expected qtool shim exposed with -E: %v", err)
 	}
 }

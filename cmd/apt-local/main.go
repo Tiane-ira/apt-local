@@ -19,7 +19,6 @@ import (
 	"github.com/apt-local/apt-local/internal/maintainer"
 	"github.com/apt-local/apt-local/internal/repo"
 	aptruntime "github.com/apt-local/apt-local/internal/runtime"
-	"github.com/apt-local/apt-local/internal/service"
 	"github.com/apt-local/apt-local/internal/shim"
 	"github.com/apt-local/apt-local/internal/solver"
 )
@@ -44,7 +43,7 @@ func main() {
 	}
 
 	if shimmedCmd, ok := shim.ResolveArgv0(os.Args[0]); ok {
-		code, err := executeCommand(context.Background(), "", "", false, shimmedCmd, os.Args[1:], true)
+		code, err := executeCommand(context.Background(), false, "", false, shimmedCmd, os.Args[1:], true)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "apt-local shim (%s): %v\n", shimmedCmd, err)
 			os.Exit(1)
@@ -63,7 +62,7 @@ func buildRootCmd() *cobra.Command {
 	var verbose bool
 	rootCmd := &cobra.Command{
 		Use:           "apt-local",
-		Short:         "Rootless userspace DEB package manager for air-gapped Debian/Ubuntu amd64",
+		Short:         "Rootless userspace DEB package manager for Debian/Ubuntu amd64",
 		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -76,7 +75,6 @@ func buildRootCmd() *cobra.Command {
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable verbose diagnostic logs (APT_LOCAL_DEBUG=1)")
 
 	rootCmd.AddCommand(
-		buildEnvCmd(),
 		buildInstallCmd(),
 		buildRemoveCmd(),
 		buildPurgeCmd(),
@@ -86,293 +84,217 @@ func buildRootCmd() *cobra.Command {
 		buildFilesCmd(),
 		buildRunCmd(),
 		buildShellCmd(),
-		buildSnapshotCmd(),
-		buildBundleCmd(),
 		buildRuntimeCmd(),
-		buildServiceCmd(),
 		buildDesktopCmd(),
-		buildInternalServiceRunCmd(),
 		buildDoctorCmd(),
 	)
 	return rootCmd
 }
 
-func buildEnvCmd() *cobra.Command {
-	envCmd := &cobra.Command{
-		Use:   "env",
-		Short: "Manage apt-local userspace environments",
-	}
-
-	var mode, distro, backend string
-	createCmd := &cobra.Command{
-		Use:   "create <name>",
-		Short: "Create a new userspace environment",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, err := newEnvManager()
-			if err != nil {
-				return err
-			}
-			layout, err := mgr.Create(args[0], mode, distro, backend)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Created environment %q (mode=%s, backend=%s) at %s\n",
-				layout.Config.Name, layout.Config.Mode, layout.Config.Backend, layout.BaseDir)
-			return nil
-		},
-	}
-	createCmd.Flags().StringVar(&mode, "mode", config.ModeHostAware, "environment mode: host-aware or isolated")
-	createCmd.Flags().StringVar(&distro, "distro", "", "target Debian/Ubuntu codename (e.g. noble, bookworm)")
-	createCmd.Flags().StringVar(&backend, "backend", config.BackendAuto, "runtime backend: auto, userns, proot, or prefix")
-
-	listCmd := &cobra.Command{
-		Use:   "list",
-		Short: "List configured environments",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, err := newEnvManager()
-			if err != nil {
-				return err
-			}
-			envs, err := mgr.List()
-			if err != nil {
-				return err
-			}
-			active := mgr.ActiveName()
-			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			fmt.Fprintln(w, "ACTIVE\tNAME\tMODE\tDISTRO\tBACKEND")
-			for _, e := range envs {
-				mark := ""
-				if e.Name == active {
-					mark = "*"
-				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", mark, e.Name, e.Mode, e.Distro, e.Backend)
-			}
-			return w.Flush()
-		},
-	}
-
-	useCmd := &cobra.Command{
-		Use:   "use <name>",
-		Short: "Set the active environment",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, err := newEnvManager()
-			if err != nil {
-				return err
-			}
-			if err := mgr.SetActive(args[0]); err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Active environment set to %q\n", args[0])
-			return nil
-		},
-	}
-
-	deleteCmd := &cobra.Command{
-		Use:   "delete <name>",
-		Short: "Delete an environment and its rootfs",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, err := newEnvManager()
-			if err != nil {
-				return err
-			}
-			if err := mgr.Delete(args[0]); err != nil {
-				return err
-			}
-			_ = shim.RemoveBindingsForEnv(mgr.Paths.ShimsMapFile(), mgr.Paths.BinDir(), args[0])
-			fmt.Fprintf(cmd.OutOrStdout(), "Deleted environment %q\n", args[0])
-			return nil
-		},
-	}
-
-	var varsEnv string
-	var includeDev bool
-	varsCmd := &cobra.Command{
-		Use:   "vars",
-		Short: "Print shell export statements for PATH and optional dev/prefix library variables",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, layout, err := resolveEnvLayout(varsEnv)
-			if err != nil {
-				return err
-			}
-			for _, kv := range aptruntime.PrefixEnvVars(layout.RootFS, mgr.Paths.BinDir(), includeDev) {
-				eq := strings.IndexByte(kv, '=')
-				if eq > 0 {
-					fmt.Fprintf(cmd.OutOrStdout(), "export %s=%q\n", kv[:eq], kv[eq+1:])
-				}
-			}
-			return nil
-		},
-	}
-	varsCmd.Flags().StringVar(&varsEnv, "env", "", "target environment name")
-	varsCmd.Flags().BoolVar(&includeDev, "dev", false, "include PKG_CONFIG_PATH, CPATH, LIBRARY_PATH, and CMAKE_PREFIX_PATH")
-
-	var bsEnv, bsDistro, bsBackend string
-	var bsForceABI, bsSkipScripts bool
-	bootstrapCmd := &cobra.Command{
-		Use:   "bootstrap <bundle.tar.zst | deb-dir>",
-		Short: "Create and populate an isolated environment from an offline bundle or .deb directory",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if bsEnv == "" {
-				bsEnv = "isolated"
-			}
-			mgr, err := newEnvManager()
-			if err != nil {
-				return err
-			}
-			layout, err := mgr.Get(bsEnv)
-			if err != nil {
-				layout, err = mgr.Create(bsEnv, config.ModeIsolated, bsDistro, bsBackend)
-				if err != nil {
-					return err
-				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Created isolated environment %q at %s\n", layout.Config.Name, layout.BaseDir)
-			} else if layout.Config.Mode != config.ModeIsolated {
-				return fmt.Errorf("environment %q already exists with mode=%s (expected isolated)", bsEnv, layout.Config.Mode)
-			}
-
-			src := args[0]
-			info, err := os.Stat(src)
-			if err != nil {
-				return err
-			}
-			if info.IsDir() {
-				debs, err := filepath.Glob(filepath.Join(src, "*.deb"))
-				if err != nil || len(debs) == 0 {
-					return fmt.Errorf("no .deb files found in directory %s", src)
-				}
-				return installLocalDebs(cmd, mgr, layout, debs, nil, installOpts{
-					ExplicitEnv: true,
-					ForceABI:    bsForceABI,
-					SkipScripts: bsSkipScripts,
-				})
-			}
-			return installBundle(cmd, mgr, layout, src, installOpts{
-				ExplicitEnv: true,
-				ForceABI:    bsForceABI,
-				SkipScripts: bsSkipScripts,
-			})
-		},
-	}
-	bootstrapCmd.Flags().StringVar(&bsEnv, "env", "isolated", "isolated environment name")
-	bootstrapCmd.Flags().StringVar(&bsDistro, "distro", "", "distro codename label")
-	bootstrapCmd.Flags().StringVar(&bsBackend, "backend", config.BackendAuto, "runtime backend: auto, userns, proot, or prefix")
-	bootstrapCmd.Flags().BoolVar(&bsForceABI, "force-abi", false, "bypass GLIBC check")
-	bootstrapCmd.Flags().BoolVar(&bsSkipScripts, "skip-scripts", false, "skip maintainer scripts")
-
-	envCmd.AddCommand(createCmd, listCmd, useCmd, deleteCmd, varsCmd, bootstrapCmd)
-	return envCmd
-}
-
 type installOpts struct {
-	ExplicitEnv          bool
+	ExplicitRuntime      bool
 	AutoIsolate          bool
 	ForceABI             bool
 	SkipScripts          bool
 	MarkRuntime          bool
 	ExposeShims          []string
+	ExposeManifestShims  bool
+	RequireDelta         bool
 	SkipSameVersionRoots bool
+	PreferPoolOverUser   bool
+	SolveAllPool         bool
 	LockedPkgs           map[string]bool
 }
 
 func buildInstallCmd() *cobra.Command {
-	var envName, bundlePath string
-	var forceABI, skipScripts, autoIsolate, noAutoIsolate bool
+	var useRuntime, forceABI, skipScripts, autoIsolate, noAutoIsolate bool
 	cmd := &cobra.Command{
-		Use:   "install [deb-files...]",
-		Short: "Install local .deb packages or an offline .bundle.tar.zst into an environment",
+		Use:   "install <deb-files...>",
+		Short: "Install local .deb packages into the local environment (auto-routing to shared runtime if host GLIBC is older)",
+		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if bundlePath == "" && len(args) == 0 {
-				return fmt.Errorf("specify one or more .deb files or --bundle <file.bundle.tar.zst>")
-			}
-			mgr, layout, err := resolveEnvLayout(envName)
+			mgr, layout, err := resolveEnvLayout(useRuntime)
 			if err != nil {
 				return err
 			}
-			useAutoIsolate := envName == "" && !noAutoIsolate
+			useAutoIsolate := !useRuntime && !noAutoIsolate
 			if cmd.Flags().Changed("auto-isolate") {
-				useAutoIsolate = autoIsolate && !noAutoIsolate
+				useAutoIsolate = !useRuntime && autoIsolate && !noAutoIsolate
 			}
-			opts := installOpts{
-				ExplicitEnv: envName != "",
-				AutoIsolate: useAutoIsolate,
-				ForceABI:    forceABI,
-				SkipScripts: skipScripts,
-			}
-			if bundlePath != "" {
-				return installBundle(cmd, mgr, layout, bundlePath, opts)
-			}
-			return installLocalDebs(cmd, mgr, layout, args, nil, opts)
+			return installLocalDebs(cmd, mgr, layout, args, nil, installOpts{
+				ExplicitRuntime: useRuntime,
+				AutoIsolate:     useAutoIsolate,
+				ForceABI:        forceABI,
+				SkipScripts:     skipScripts,
+			})
 		},
 	}
-	cmd.Flags().StringVar(&envName, "env", "", "target environment name")
-	cmd.Flags().StringVar(&bundlePath, "bundle", "", "offline bundle (.bundle.tar.zst) created by bundle pack")
-	cmd.Flags().BoolVar(&forceABI, "force-abi", false, "bypass GLIBC host compatibility check")
-	cmd.Flags().BoolVar(&skipScripts, "skip-scripts", false, "skip dpkg preinst/postinst maintainer scripts")
-	cmd.Flags().BoolVar(&autoIsolate, "auto-isolate", true, "automatically route packages requiring newer GLIBC to a compatible isolated runtime")
-	cmd.Flags().BoolVar(&noAutoIsolate, "no-auto-isolate", false, "disable automatic routing to isolated runtime on GLIBC mismatch")
+	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "install directly into the shared high-version runtime environment")
+	cmd.Flags().BoolVarP(&forceABI, "force-abi", "f", false, "bypass GLIBC host compatibility check")
+	cmd.Flags().BoolVarP(&skipScripts, "skip-scripts", "s", false, "skip dpkg preinst/postinst maintainer scripts")
+	cmd.Flags().BoolVarP(&autoIsolate, "auto-isolate", "i", true, "automatically route packages requiring newer GLIBC to the shared runtime")
+	cmd.Flags().BoolVarP(&noAutoIsolate, "no-auto-isolate", "I", false, "disable automatic routing to shared runtime on GLIBC mismatch")
 	return cmd
 }
 
-func installBundle(cmd *cobra.Command, mgr *config.Manager, layout config.EnvLayout, bundlePath string, opts installOpts) error {
-	stageDir, err := os.MkdirTemp("", "apt-local-bundle-*")
+func validateRuntimeImportManifest(archivePath string, manifest bundle.Manifest, existingLayout config.EnvLayout, hasRuntime, forceABI bool) error {
+	if manifest.FormatVersion != bundle.FormatVersion {
+		return fmt.Errorf("archive %s has unsupported format_version %d (expected %d)",
+			archivePath, manifest.FormatVersion, bundle.FormatVersion)
+	}
+	if manifest.Kind != bundle.KindRuntime && manifest.Kind != bundle.KindRuntimeDelta {
+		return fmt.Errorf("archive %s has kind %q; runtime import only accepts %q or %q archives",
+			archivePath, manifest.Kind, bundle.KindRuntime, bundle.KindRuntimeDelta)
+	}
+	if manifest.Arch != "" && manifest.Arch != config.DefaultArch {
+		return fmt.Errorf("archive %s has unsupported architecture %q (expected %q)",
+			archivePath, manifest.Arch, config.DefaultArch)
+	}
+	if len(manifest.Packages) == 0 {
+		return fmt.Errorf("runtime archive %s contains no packages", archivePath)
+	}
+
+	if manifest.Kind == bundle.KindRuntimeDelta {
+		if !hasRuntime {
+			return fmt.Errorf("no shared runtime is installed; import a full runtime archive first")
+		}
+		if !existingLayout.IsBootstrapped() {
+			return fmt.Errorf("shared runtime %q is not bootstrapped; import a full runtime archive first", existingLayout.Config.Name)
+		}
+	}
+
+	if hasRuntime && !forceABI {
+		if manifest.Distro != "" && existingLayout.Config.Distro != "" && manifest.Distro != existingLayout.Config.Distro {
+			return fmt.Errorf("runtime archive distro %q does not match installed runtime distro %q (pass --force-abi to override)",
+				manifest.Distro, existingLayout.Config.Distro)
+		}
+		installedGlibc := existingLayout.Config.ProvidedGlibc
+		if installedGlibc == "" {
+			_, installedGlibc, _ = deb.InspectGlibcInRoot(existingLayout.RootFS)
+		}
+		if manifest.Kind == bundle.KindRuntimeDelta {
+			if manifest.AgainstHostGlibc != "" && installedGlibc != "" &&
+				deb.CompareGlibcTags(manifest.AgainstHostGlibc, installedGlibc) > 0 {
+				return fmt.Errorf("runtime-delta %s targets %s, which is newer than installed runtime (%s); rebuild and import a full runtime",
+					archivePath, manifest.AgainstHostGlibc, installedGlibc)
+			}
+		} else if manifest.ProvidedGlibc != "" && installedGlibc != "" &&
+			deb.CompareGlibcTags(manifest.ProvidedGlibc, installedGlibc) < 0 {
+			return fmt.Errorf("runtime archive %s provides %s, which is older than installed runtime (%s); pass --force-abi to downgrade",
+				archivePath, manifest.ProvidedGlibc, installedGlibc)
+		}
+	}
+	return nil
+}
+
+func verifyExtractedManifestPackages(manifest bundle.Manifest, debPaths []string) error {
+	if len(debPaths) != len(manifest.Packages) {
+		return fmt.Errorf("extracted %d packages, manifest lists %d", len(debPaths), len(manifest.Packages))
+	}
+	for i, p := range debPaths {
+		expected := manifest.Packages[i]
+		pkg, err := deb.InspectControlFile(p)
+		if err != nil {
+			return fmt.Errorf("inspect extracted package %s: %w", expected.PoolFile, err)
+		}
+		if expected.Package != "" && pkg.Control.Meta.Package != expected.Package {
+			return fmt.Errorf("package mismatch in %s: got %q, manifest says %q", expected.PoolFile, pkg.Control.Meta.Package, expected.Package)
+		}
+		if expected.Version != "" && pkg.Control.Meta.Version != expected.Version {
+			return fmt.Errorf("version mismatch for %s: got %q, manifest says %q", expected.Package, pkg.Control.Meta.Version, expected.Version)
+		}
+		if expected.Architecture != "" && pkg.Control.Meta.Architecture != "" && pkg.Control.Meta.Architecture != expected.Architecture {
+			return fmt.Errorf("architecture mismatch for %s: got %q, manifest says %q", expected.Package, pkg.Control.Meta.Architecture, expected.Architecture)
+		}
+	}
+	return nil
+}
+
+func installRuntimeArchive(cmd *cobra.Command, mgr *config.Manager, archivePath, rtBackend string, backendChanged bool, opts installOpts) (bundle.Manifest, error) {
+	existingLayout, hasRuntime, err := mgr.HasRuntime()
 	if err != nil {
-		return fmt.Errorf("create temp dir for bundle: %w", err)
+		return bundle.Manifest{}, err
+	}
+
+	preManifest, err := bundle.Inspect(archivePath)
+	if err != nil {
+		return bundle.Manifest{}, err
+	}
+	if err := validateRuntimeImportManifest(archivePath, preManifest, existingLayout, hasRuntime, opts.ForceABI); err != nil {
+		return bundle.Manifest{}, err
+	}
+	if opts.RequireDelta && preManifest.Kind != bundle.KindRuntimeDelta {
+		return bundle.Manifest{}, fmt.Errorf("archive %s has kind %q (expected %q when -D/--delta is set)",
+			archivePath, preManifest.Kind, bundle.KindRuntimeDelta)
+	}
+
+	stageDir, err := os.MkdirTemp("", "apt-local-runtime-*")
+	if err != nil {
+		return bundle.Manifest{}, fmt.Errorf("create temp dir for runtime archive: %w", err)
 	}
 	defer os.RemoveAll(stageDir)
 
-	manifest, debPaths, err := bundle.Extract(bundlePath, stageDir)
+	manifest, debPaths, err := bundle.Extract(archivePath, stageDir)
 	if err != nil {
-		return err
+		return bundle.Manifest{}, err
 	}
-	if (manifest.Kind == bundle.KindRuntime || manifest.Kind == bundle.KindRuntimeDelta) && !opts.MarkRuntime {
-		return fmt.Errorf("bundle %s is a GLIBC runtime archive (%s); import it with 'apt-local runtime import %s'", bundlePath, manifest.Kind, bundlePath)
+	if err := validateRuntimeImportManifest(archivePath, manifest, existingLayout, hasRuntime, opts.ForceABI); err != nil {
+		return bundle.Manifest{}, err
 	}
-	if manifest.Kind == bundle.KindRuntimeDelta {
-		if !layout.Config.IsRuntime || layout.Config.Mode != config.ModeIsolated {
-			return fmt.Errorf("runtime-delta archive %s requires an existing isolated runtime environment", bundlePath)
-		}
-		if manifest.Distro != "" && layout.Config.Distro != "" && manifest.Distro != layout.Config.Distro {
-			return fmt.Errorf("runtime-delta distro %q does not match target runtime %q (%q)",
-				manifest.Distro, layout.Config.Name, layout.Config.Distro)
-		}
-		if !opts.ForceABI && manifest.AgainstHostGlibc != "" && layout.Config.ProvidedGlibc != "" &&
-			deb.CompareGlibcTags(manifest.AgainstHostGlibc, layout.Config.ProvidedGlibc) > 0 {
-			return fmt.Errorf("runtime-delta %s targets %s, which is newer than runtime %q (%s); rebuild and import a full runtime",
-				bundlePath, manifest.AgainstHostGlibc, layout.Config.Name, layout.Config.ProvidedGlibc)
-		}
-		if opts.LockedPkgs == nil {
-			opts.LockedPkgs = bundle.DefaultLockedRuntimeCorePackages()
-		}
-		opts.SkipSameVersionRoots = true
+	if err := verifyExtractedManifestPackages(manifest, debPaths); err != nil {
+		return bundle.Manifest{}, err
 	}
-	if manifest.Kind == bundle.KindRuntime {
-		opts.SkipSameVersionRoots = true
-	}
-	if manifest.Mode != "" && manifest.Mode != layout.Config.Mode {
-		if manifest.Mode == config.ModeIsolated && layout.Config.Mode == config.ModeHostAware && opts.AutoIsolate {
-			reqGlibc := manifest.ProvidedGlibc
-			if reqGlibc == "" {
-				reqGlibc = manifest.AgainstHostGlibc
+
+	var layout config.EnvLayout
+	createdNew := false
+	if hasRuntime {
+		layout = existingLayout
+		if backendChanged && rtBackend != "" && layout.Config.Backend != rtBackend {
+			if err := config.ValidateBackend(rtBackend); err != nil {
+				return bundle.Manifest{}, err
 			}
-			if isoLayout, provided, found, fErr := mgr.FindCompatibleIsolatedEnv(reqGlibc); fErr == nil && found {
-				fmt.Fprintf(cmd.OutOrStdout(), "Routing isolated bundle into compatible runtime %q (provides %s)...\n",
-					isoLayout.Config.Name, provided)
-				layout = isoLayout
-			} else {
-				return fmt.Errorf("bundle mode is %q (target GLIBC %s) and no compatible isolated runtime is available; import one with 'apt-local runtime import' or use 'apt-local env bootstrap %s'",
-					manifest.Mode, reqGlibc, bundlePath)
+			layout.Config.Backend = rtBackend
+			if err := mgr.UpdateConfig(layout.Config); err != nil {
+				return bundle.Manifest{}, err
 			}
-		} else {
-			return fmt.Errorf("bundle mode is %q but environment %q is %q; create or select a matching environment",
-				manifest.Mode, layout.Config.Name, layout.Config.Mode)
+		}
+	} else {
+		layout, err = mgr.EnsureRuntime(manifest.Distro, rtBackend)
+		if err != nil {
+			return bundle.Manifest{}, err
+		}
+		createdNew = true
+	}
+
+	opts.PreferPoolOverUser = true
+	opts.SolveAllPool = true
+	opts.SkipSameVersionRoots = false
+	if opts.ExposeManifestShims && len(manifest.ExposeShims) > 0 {
+		opts.ExposeShims = append(append([]string(nil), opts.ExposeShims...), manifest.ExposeShims...)
+	}
+	if manifest.Kind == bundle.KindRuntimeDelta && !opts.ForceABI && opts.LockedPkgs == nil {
+		opts.LockedPkgs = bundle.DefaultLockedRuntimeCorePackages()
+	}
+
+	fmt.Fprintf(cmd.OutOrStdout(), "Loaded runtime archive (%d packages, kind=%s)\n", len(manifest.Packages), manifest.Kind)
+	if err := installLocalDebs(cmd, mgr, layout, debPaths, manifest.Roots, opts); err != nil {
+		if createdNew {
+			_ = os.RemoveAll(layout.BaseDir)
+		}
+		return bundle.Manifest{}, err
+	}
+
+	if updatedLayout, rErr := mgr.GetRuntime(); rErr == nil {
+		needUpdate := false
+		if manifest.Distro != "" && (updatedLayout.Config.Distro == "" || (opts.ForceABI && updatedLayout.Config.Distro != manifest.Distro)) {
+			updatedLayout.Config.Distro = manifest.Distro
+			needUpdate = true
+		}
+		if needUpdate {
+			_ = mgr.UpdateConfig(updatedLayout.Config)
 		}
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "Loaded offline bundle (%d packages, mode=%s)\n", len(manifest.Packages), manifest.Mode)
-	return installLocalDebs(cmd, mgr, layout, debPaths, manifest.Roots, opts)
+	return manifest, nil
 }
 
 func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.EnvLayout, debPaths []string, explicitRoots []string, opts installOpts) error {
@@ -410,6 +332,10 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 	if len(roots) == 0 {
 		roots = allNames
 	}
+	solveTargets := roots
+	if opts.SolveAllPool {
+		solveTargets = allNames
+	}
 
 	store := db.NewStore(layout.DBDir)
 	userPkgs, err := store.ListInstalled()
@@ -434,7 +360,7 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 		}
 	}
 
-	plan := solver.Resolve(roots, solver.Options{
+	plan := solver.Resolve(solveTargets, solver.Options{
 		TargetArch:           layout.Config.Arch,
 		HostGlibc:            hostGlibc,
 		HostPkgs:             hostPkgs,
@@ -442,29 +368,28 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 		Pool:                 pool,
 		LockedPkgs:           opts.LockedPkgs,
 		SkipSameVersionRoots: opts.SkipSameVersionRoots,
+		PreferPoolOverUser:   opts.PreferPoolOverUser,
 	})
 	if !plan.OK() && layout.Config.Mode == config.ModeHostAware && !opts.ForceABI {
-		if neededGlibc, needsRuntime := detectRequiredNewerGlibc(pool, hostGlibc, plan); needsRuntime {
-			if opts.AutoIsolate {
-				if isoLayout, provided, found, fErr := mgr.FindCompatibleIsolatedEnv(neededGlibc); fErr == nil && found {
-					fmt.Fprintf(cmd.OutOrStdout(), "Host GLIBC (%s) is older than required %s; routing install to shared isolated runtime %q (provides %s).\n",
-						hostGlibc, neededGlibc, isoLayout.Config.Name, provided)
-					layout = isoLayout
-					store = db.NewStore(layout.DBDir)
-					userPkgs, err = store.ListInstalled()
-					if err != nil {
-						return err
-					}
-					hostPkgs = nil
-					hostGlibc = ""
-					plan = solver.Resolve(roots, solver.Options{
-						TargetArch: layout.Config.Arch,
-						UserPkgs:   userPkgs,
-						Pool:       pool,
-					})
-				} else {
-					return formatMissingRuntimeError(neededGlibc, hostGlibc)
+		if neededGlibc, needsRuntime := detectRequiredNewerGlibc(pool, hostGlibc, plan); needsRuntime && opts.AutoIsolate {
+			if rtLayout, provided, found, fErr := mgr.FindCompatibleRuntime(neededGlibc); fErr == nil && found {
+				fmt.Fprintf(cmd.OutOrStdout(), "Host GLIBC (%s) is older than required %s; routing install to shared runtime %q (provides %s).\n",
+					hostGlibc, neededGlibc, rtLayout.Config.Name, provided)
+				layout = rtLayout
+				store = db.NewStore(layout.DBDir)
+				userPkgs, err = store.ListInstalled()
+				if err != nil {
+					return err
 				}
+				hostPkgs = nil
+				hostGlibc = ""
+				plan = solver.Resolve(roots, solver.Options{
+					TargetArch: layout.Config.Arch,
+					UserPkgs:   userPkgs,
+					Pool:       pool,
+				})
+			} else {
+				return formatMissingRuntimeError(neededGlibc, hostGlibc)
 			}
 		}
 	}
@@ -492,7 +417,7 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 
 	var backend aptruntime.Backend
 	if !opts.SkipScripts {
-		caps := aptruntime.DetectCapabilitiesWithLibexec(mgr.Paths.LibexecDir(version))
+		caps := aptruntime.DetectCapabilities()
 		b, bErr := aptruntime.SelectBackend(layout.Config.Backend, caps)
 		if bErr == nil && b.Name() != "prefix" {
 			backend = b
@@ -501,7 +426,6 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 
 	selfExe, _ := os.Executable()
 	var totalShims []string
-	var totalServices []string
 	var totalDesktops []string
 	var warnedPrefix bool
 
@@ -535,8 +459,13 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 					return err
 				}
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Upgrading %s (%s -> %s) in %s...\n",
-				pkgName, oldPkg.Meta.Version, cand.Meta.Version, layout.Config.Name)
+			if oldPkg.Meta.Version == cand.Meta.Version {
+				fmt.Fprintf(cmd.OutOrStdout(), "Reinstalling %s (%s) in %s...\n",
+					pkgName, cand.Meta.Version, layout.Config.Name)
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "Upgrading %s (%s -> %s) in %s...\n",
+					pkgName, oldPkg.Meta.Version, cand.Meta.Version, layout.Config.Name)
+			}
 		} else {
 			if backend != nil && !twoPhaseBootstrap {
 				if err := maintainer.RunScript(cmd.Context(), backend, layout, pkgName, "preinst", pkg.Control.Scripts["preinst"], "install"); err != nil {
@@ -548,7 +477,7 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 		}
 
 		if backend == nil && !opts.SkipScripts && hasScripts && !warnedPrefix {
-			fmt.Fprintln(cmd.ErrOrStderr(), "Warning: neither UserNS nor PRoot backend is active; skipping dpkg maintainer scripts (preinst/postinst)")
+			fmt.Fprintln(cmd.ErrOrStderr(), "Warning: UserNS backend is inactive; skipping dpkg maintainer scripts (preinst/postinst)")
 			warnedPrefix = true
 		}
 
@@ -593,6 +522,7 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 					if isUpgrade {
 						oldArg = oldPkg.Meta.Version
 					}
+					preBins := maintainer.SnapshotBinEntries(layout.RootFS)
 					if err := maintainer.RunScript(cmd.Context(), backend, layout, pkgName, "postinst", pkg.Control.Scripts["postinst"], "configure", oldArg); err != nil {
 						_ = store.SetPackageStatus(pkgName, "install ok half-configured")
 						return err
@@ -600,9 +530,21 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 					if err := store.SetPackageStatus(pkgName, "install ok installed"); err != nil {
 						return err
 					}
+					altFiles, err := maintainer.SyncAlternatives(layout, pkgName)
+					if err != nil {
+						return err
+					}
+					newBins := maintainer.DiffNewBinEntries(layout.RootFS, preBins)
+					if merged, changed := appendUniquePaths(res.Files, altFiles, newBins); changed {
+						res.Files = merged
+						if err := store.WriteFilesList(pkgName, res.Files); err != nil {
+							return err
+						}
+					}
 				}
 				if isUpgrade {
 					_ = maintainer.RunScript(cmd.Context(), backend, layout, pkgName, "postrm", nil, "upgrade", cand.Meta.Version)
+					_, _ = maintainer.SyncAlternatives(layout, "")
 				}
 			}
 		}
@@ -634,14 +576,6 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 				}
 			}
 		}
-
-		if !opts.MarkRuntime {
-			if units, err := service.RegisterFromFiles(layout.DBDir, layout.RootFS, pkgName, res.Files); err == nil {
-				for _, u := range units {
-					totalServices = append(totalServices, u.Name)
-				}
-			}
-		}
 	}
 
 	if backend != nil && twoPhaseBootstrap && len(deferredConfigure) > 0 {
@@ -657,6 +591,7 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 				return err
 			}
 		}
+		_, _ = maintainer.SyncAlternatives(layout, "")
 	}
 
 	if layout.Config.Mode == config.ModeIsolated {
@@ -665,7 +600,7 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 			probedGlibc = maxProvidedGlibc
 		}
 		updated := false
-		if probedGlibc != "" && (layout.Config.ProvidedGlibc == "" || deb.CompareGlibcTags(probedGlibc, layout.Config.ProvidedGlibc) > 0) {
+		if probedGlibc != "" && (layout.Config.ProvidedGlibc == "" || deb.CompareGlibcTags(probedGlibc, layout.Config.ProvidedGlibc) > 0 || (opts.ForceABI && probedGlibc != layout.Config.ProvidedGlibc)) {
 			layout.Config.ProvidedGlibc = probedGlibc
 			updated = true
 		}
@@ -711,9 +646,6 @@ func installLocalDebs(cmd *cobra.Command, mgr *config.Manager, layout config.Env
 	}
 	if len(totalShims) > 0 {
 		fmt.Fprintf(cmd.OutOrStdout(), "Exposed shims in %s: %s\n", mgr.Paths.BinDir(), strings.Join(totalShims, ", "))
-	}
-	if len(totalServices) > 0 {
-		fmt.Fprintf(cmd.OutOrStdout(), "Registered services (start via 'apt-local service start <name>'): %s\n", strings.Join(totalServices, ", "))
 	}
 	if len(totalDesktops) > 0 {
 		fmt.Fprintf(cmd.OutOrStdout(), "Exported desktop entries: %s\n", strings.Join(totalDesktops, ", "))
@@ -856,7 +788,7 @@ func debVersionToGlibcTag(ver string) string {
 
 func formatMissingRuntimeError(neededGlibc, hostGlibc string) error {
 	return fmt.Errorf(
-		"package(s) require %s, which is newer than host %s, and no compatible isolated runtime is installed.\n"+
+		"package(s) require %s, which is newer than host %s, and no compatible shared runtime is installed.\n"+
 			"To prepare a shared high-version GLIBC runtime once:\n"+
 			"  1. On an online machine: apt-local runtime pack --distro noble -o glibc-noble.runtime.tar.zst\n"+
 			"  2. On this machine   : apt-local runtime import glibc-noble.runtime.tar.zst\n"+
@@ -903,48 +835,64 @@ func diffStaleFiles(oldFiles, newFiles []string) []string {
 	return stale
 }
 
+func appendUniquePaths(base []string, extraSets ...[]string) ([]string, bool) {
+	seen := make(map[string]bool, len(base))
+	for _, p := range base {
+		seen[p] = true
+	}
+	out := append([]string(nil), base...)
+	changed := false
+	for _, set := range extraSets {
+		for _, p := range set {
+			if p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+				changed = true
+			}
+		}
+	}
+	return out, changed
+}
+
 func buildRemoveCmd() *cobra.Command {
-	var envName string
-	var skipScripts, force bool
+	var useRuntime, skipScripts, force bool
 	cmd := &cobra.Command{
 		Use:   "remove <packages...>",
-		Short: "Remove packages from an environment (preserving conffiles)",
+		Short: "Remove packages from the environment (preserving conffiles)",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return uninstallPackages(cmd, envName, args, false, force, skipScripts)
+			return uninstallPackages(cmd, useRuntime, args, false, force, skipScripts)
 		},
 	}
-	cmd.Flags().StringVar(&envName, "env", "", "target environment name")
-	cmd.Flags().BoolVar(&skipScripts, "skip-scripts", false, "skip dpkg prerm/postrm maintainer scripts")
-	cmd.Flags().BoolVar(&force, "force", false, "ignore reverse dependency checks")
+	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "target the shared runtime environment")
+	cmd.Flags().BoolVarP(&skipScripts, "skip-scripts", "s", false, "skip dpkg prerm/postrm maintainer scripts")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "ignore reverse dependency checks")
 	return cmd
 }
 
 func buildPurgeCmd() *cobra.Command {
-	var envName string
-	var skipScripts, force bool
+	var useRuntime, skipScripts, force bool
 	cmd := &cobra.Command{
 		Use:   "purge <packages...>",
-		Short: "Purge packages and their conffiles from an environment",
+		Short: "Purge packages and their conffiles from the environment",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return uninstallPackages(cmd, envName, args, true, force, skipScripts)
+			return uninstallPackages(cmd, useRuntime, args, true, force, skipScripts)
 		},
 	}
-	cmd.Flags().StringVar(&envName, "env", "", "target environment name")
-	cmd.Flags().BoolVar(&skipScripts, "skip-scripts", false, "skip dpkg prerm/postrm maintainer scripts")
-	cmd.Flags().BoolVar(&force, "force", false, "ignore reverse dependency checks")
+	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "target the shared runtime environment")
+	cmd.Flags().BoolVarP(&skipScripts, "skip-scripts", "s", false, "skip dpkg prerm/postrm maintainer scripts")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "ignore reverse dependency checks")
 	return cmd
 }
 
 func buildAutoremoveCmd() *cobra.Command {
-	var envName string
-	var skipScripts, purge bool
+	var useRuntime, skipScripts, purge bool
 	cmd := &cobra.Command{
 		Use:   "autoremove",
 		Short: "Remove orphaned dependency packages that are no longer required",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(envName)
+			_, layout, err := resolveEnvLayout(useRuntime)
 			if err != nil {
 				return err
 			}
@@ -962,17 +910,17 @@ func buildAutoremoveCmd() *cobra.Command {
 				fmt.Fprintln(cmd.OutOrStdout(), "No orphaned packages to remove.")
 				return nil
 			}
-			return uninstallPackages(cmd, envName, orphans, purge, true, skipScripts)
+			return uninstallPackages(cmd, useRuntime, orphans, purge, true, skipScripts)
 		},
 	}
-	cmd.Flags().StringVar(&envName, "env", "", "target environment name")
-	cmd.Flags().BoolVar(&purge, "purge", false, "also purge conffiles of orphaned packages")
-	cmd.Flags().BoolVar(&skipScripts, "skip-scripts", false, "skip dpkg prerm/postrm maintainer scripts")
+	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "target the shared runtime environment")
+	cmd.Flags().BoolVarP(&purge, "purge", "p", false, "also purge conffiles of orphaned packages")
+	cmd.Flags().BoolVarP(&skipScripts, "skip-scripts", "s", false, "skip dpkg prerm/postrm maintainer scripts")
 	return cmd
 }
 
-func uninstallPackages(cmd *cobra.Command, envName string, pkgNames []string, purge, force, skipScripts bool) error {
-	mgr, layout, err := resolveEnvLayout(envName)
+func uninstallPackages(cmd *cobra.Command, useRuntime bool, pkgNames []string, purge, force, skipScripts bool) error {
+	mgr, layout, err := resolveEnvLayout(useRuntime)
 	if err != nil {
 		return err
 	}
@@ -1000,7 +948,7 @@ func uninstallPackages(cmd *cobra.Command, envName string, pkgNames []string, pu
 
 	var backend aptruntime.Backend
 	if !skipScripts {
-		caps := aptruntime.DetectCapabilitiesWithLibexec(mgr.Paths.LibexecDir(version))
+		caps := aptruntime.DetectCapabilities()
 		if b, bErr := aptruntime.SelectBackend(layout.Config.Backend, caps); bErr == nil && b.Name() != "prefix" {
 			backend = b
 		}
@@ -1018,14 +966,6 @@ func uninstallPackages(cmd *cobra.Command, envName string, pkgNames []string, pu
 				return err
 			}
 		}
-		if units, err := service.ListUnits(layout.DBDir); err == nil {
-			for _, u := range units {
-				if u.Package == pkgName {
-					_ = service.Stop(layout, u.Name)
-				}
-			}
-		}
-		service.RemovePackageUnits(layout.DBDir, pkgName)
 		desktop.RemovePackageExports(layout.InfoDir, pkgName)
 
 		files, err := store.ReadFilesList(pkgName)
@@ -1050,7 +990,9 @@ func uninstallPackages(cmd *cobra.Command, envName string, pkgNames []string, pu
 				if err := maintainer.RunScript(cmd.Context(), backend, layout, pkgName, "postrm", nil, "purge"); err != nil {
 					return err
 				}
+				_, _ = maintainer.SyncAlternatives(layout, "")
 			}
+			_ = maintainer.RemovePackageAlternatives(layout, pkgName)
 			if err := store.RecordPurge(pkgName); err != nil {
 				return err
 			}
@@ -1060,7 +1002,9 @@ func uninstallPackages(cmd *cobra.Command, envName string, pkgNames []string, pu
 				if err := maintainer.RunScript(cmd.Context(), backend, layout, pkgName, "postrm", nil, "remove"); err != nil {
 					return err
 				}
+				_, _ = maintainer.SyncAlternatives(layout, "")
 			}
+			_ = maintainer.RemovePackageAlternatives(layout, pkgName)
 			keepConf := len(conffiles) > 0
 			if err := store.RecordRemove(pkgName, keepConf); err != nil {
 				return err
@@ -1102,13 +1046,13 @@ func removeTrackedFiles(rootfs string, files []string, preserve map[string]bool)
 }
 
 func buildInfoCmd() *cobra.Command {
-	var envName string
+	var useRuntime bool
 	cmd := &cobra.Command{
 		Use:   "info <package>",
 		Short: "Show metadata, dependencies, and reverse dependencies of an installed package",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(envName)
+			_, layout, err := resolveEnvLayout(useRuntime)
 			if err != nil {
 				return err
 			}
@@ -1141,18 +1085,18 @@ func buildInfoCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&envName, "env", "", "target environment name")
+	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "query the shared runtime environment")
 	return cmd
 }
 
 func buildFilesCmd() *cobra.Command {
-	var envName string
+	var useRuntime bool
 	cmd := &cobra.Command{
 		Use:   "files <package>",
 		Short: "List files installed by a package in the environment",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(envName)
+			_, layout, err := resolveEnvLayout(useRuntime)
 			if err != nil {
 				return err
 			}
@@ -1169,18 +1113,17 @@ func buildFilesCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&envName, "env", "", "target environment name")
+	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "query the shared runtime environment")
 	return cmd
 }
 
 func buildListCmd() *cobra.Command {
-	var envName string
-	var includeHost bool
+	var useRuntime, includeHost bool
 	cmd := &cobra.Command{
 		Use:   "list",
-		Short: "List installed packages in an environment",
+		Short: "List installed packages in the local or shared runtime environment",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(envName)
+			_, layout, err := resolveEnvLayout(useRuntime)
 			if err != nil {
 				return err
 			}
@@ -1216,20 +1159,20 @@ func buildListCmd() *cobra.Command {
 			return w.Flush()
 		},
 	}
-	cmd.Flags().StringVar(&envName, "env", "", "target environment name")
-	cmd.Flags().BoolVar(&includeHost, "all", false, "include host baseline packages in host-aware mode")
+	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "list packages in the shared runtime environment")
+	cmd.Flags().BoolVarP(&includeHost, "all", "a", false, "include host baseline packages in local environment")
 	return cmd
 }
 
 func buildRunCmd() *cobra.Command {
-	var envName, backend string
-	var gui bool
+	var backend string
+	var useRuntime, gui bool
 	cmd := &cobra.Command{
 		Use:   "run <command> [args...]",
-		Short: "Run a command inside the virtualized environment",
+		Short: "Run a command inside the local or shared runtime environment",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			code, err := executeCommand(cmd.Context(), envName, backend, gui, args[0], args[1:], envName == "")
+			code, err := executeCommand(cmd.Context(), useRuntime, backend, gui, args[0], args[1:], !useRuntime)
 			if err != nil {
 				return err
 			}
@@ -1240,24 +1183,24 @@ func buildRunCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().SetInterspersed(false)
-	cmd.Flags().StringVar(&envName, "env", "", "target environment name")
-	cmd.Flags().StringVar(&backend, "backend", "", "override runtime backend (auto, userns, prefix)")
-	cmd.Flags().BoolVar(&gui, "gui", false, "enable X11/Wayland/D-Bus/GPU device passthrough")
+	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "run inside the shared runtime environment")
+	cmd.Flags().StringVarP(&backend, "backend", "b", "", "override runtime backend (auto, userns, prefix)")
+	cmd.Flags().BoolVarP(&gui, "gui", "g", false, "enable X11/Wayland/D-Bus/GPU device passthrough")
 	return cmd
 }
 
 func buildShellCmd() *cobra.Command {
-	var envName, backend string
-	var gui bool
+	var backend string
+	var useRuntime, gui bool
 	cmd := &cobra.Command{
 		Use:   "shell",
-		Short: "Open an interactive shell inside the environment",
+		Short: "Open an interactive shell inside the local or shared runtime environment",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			shell := os.Getenv("SHELL")
 			if shell == "" {
 				shell = "/bin/bash"
 			}
-			code, err := executeCommand(cmd.Context(), envName, backend, gui, shell, nil, false)
+			code, err := executeCommand(cmd.Context(), useRuntime, backend, gui, shell, nil, false)
 			if err != nil {
 				return err
 			}
@@ -1268,187 +1211,10 @@ func buildShellCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().SetInterspersed(false)
-	cmd.Flags().StringVar(&envName, "env", "", "target environment name")
-	cmd.Flags().StringVar(&backend, "backend", "", "override runtime backend (auto, userns, prefix)")
-	cmd.Flags().BoolVar(&gui, "gui", false, "enable X11/Wayland/D-Bus/GPU device passthrough")
+	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "open shell inside the shared runtime environment")
+	cmd.Flags().StringVarP(&backend, "backend", "b", "", "override runtime backend (auto, userns, prefix)")
+	cmd.Flags().BoolVarP(&gui, "gui", "g", false, "enable X11/Wayland/D-Bus/GPU device passthrough")
 	return cmd
-}
-
-func buildSnapshotCmd() *cobra.Command {
-	snapCmd := &cobra.Command{
-		Use:   "snapshot",
-		Short: "Export host/env baseline snapshots for air-gapped dependency packing",
-	}
-	var envName string
-	exportCmd := &cobra.Command{
-		Use:   "export <output-file>",
-		Short: "Export installed package baseline + GLIBC version to a snapshot file",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(envName)
-			if err != nil {
-				return err
-			}
-			hostStatus := db.HostStatusPath
-			var snapGlibc string
-			if layout.Config.Mode == config.ModeIsolated {
-				hostStatus = ""
-				snapGlibc = layout.Config.ProvidedGlibc
-				if snapGlibc == "" {
-					_, snapGlibc, _ = deb.InspectGlibcInRoot(layout.RootFS)
-				}
-			} else {
-				_, snapGlibc, _ = inspectHostGlibc()
-			}
-			snap, err := db.ExportSnapshot(hostStatus, db.NewStore(layout.DBDir), snapGlibc)
-			if err != nil {
-				return err
-			}
-			if err := db.WriteSnapshot(args[0], snap); err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Exported snapshot (arch=%s, host_glibc=%s) to %s\n",
-				snap.Arch, snap.HostGlibc, args[0])
-			return nil
-		},
-	}
-	exportCmd.Flags().StringVar(&envName, "env", "", "environment name to include in snapshot")
-	snapCmd.AddCommand(exportCmd)
-	return snapCmd
-}
-
-func buildBundleCmd() *cobra.Command {
-	bundleCmd := &cobra.Command{
-		Use:   "bundle",
-		Short: "Pack online dependency closures and install air-gapped offline bundles",
-	}
-
-	var outPath, distro, mode, snapshotPath, mirror string
-	var sourceLines, keyrings []string
-	var allowUnsigned, insecureTLS bool
-	var workers int
-
-	packCmd := &cobra.Command{
-		Use:   "pack <packages...>",
-		Short: "Resolve and pack packages (plus dependencies) into an offline .bundle.tar.zst",
-		Args:  cobra.MinimumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			paths, err := config.ResolvePaths()
-			if err != nil {
-				return err
-			}
-			sources, err := parseSourceLines(sourceLines)
-			if err != nil {
-				return err
-			}
-			if outPath == "" {
-				outPath = args[0] + ".bundle.tar.zst"
-			}
-			logf := func(format string, a ...any) {
-				fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", a...)
-			}
-			manifest, err := bundle.Pack(cmd.Context(), bundle.PackOptions{
-				Mode:         mode,
-				Distro:       distro,
-				Mirror:       mirror,
-				Roots:        args,
-				Sources:      sources,
-				SnapshotPath: snapshotPath,
-				CacheDir:     filepath.Join(paths.CacheDir, "archives"),
-				OutputPath:   outPath,
-				Workers:      workers,
-				Logf:         logf,
-				ClientOpts: repo.ClientOptions{
-					KeyringPaths:  keyrings,
-					AllowUnsigned: allowUnsigned,
-					InsecureTLS:   insecureTLS,
-					ListsCacheDir: filepath.Join(paths.CacheDir, "lists"),
-					Logf:          logf,
-				},
-			})
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Packed %d packages into %s (mode=%s, distro=%s)\n",
-				len(manifest.Packages), outPath, manifest.Mode, manifest.Distro)
-			return nil
-		},
-	}
-	packCmd.Flags().StringVarP(&outPath, "output", "o", "", "output bundle file (.bundle.tar.zst)")
-	packCmd.Flags().StringVar(&distro, "distro", "bookworm", "preset Debian/Ubuntu codename (bookworm, bullseye, trixie, focal, jammy, noble)")
-	packCmd.Flags().StringVar(&mirror, "mirror", "tuna", "APT mirror preset ('tuna', 'official') or custom base URL")
-	packCmd.Flags().StringVar(&mode, "mode", config.ModeHostAware, "target mode: host-aware or isolated")
-	packCmd.Flags().StringVar(&snapshotPath, "against", "", "host snapshot file from air-gapped machine (host-aware delta packing)")
-	packCmd.Flags().StringArrayVar(&sourceLines, "source", nil, "custom APT source line (repeatable)")
-	packCmd.Flags().StringArrayVar(&keyrings, "keyring", nil, "PGP keyring file path (repeatable)")
-	packCmd.Flags().BoolVar(&allowUnsigned, "allow-unsigned", false, "allow repositories without GPG verification")
-	packCmd.Flags().BoolVar(&insecureTLS, "insecure-tls", false, "skip TLS verification")
-	packCmd.Flags().IntVar(&workers, "workers", 4, "concurrent download workers")
-
-	inspectCmd := &cobra.Command{
-		Use:   "inspect <bundle.tar.zst>",
-		Short: "Inspect manifest and package list inside an offline bundle",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			m, err := bundle.Inspect(args[0])
-			if err != nil {
-				return err
-			}
-			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "Format Version : %d\n", m.FormatVersion)
-			if m.Kind != "" {
-				fmt.Fprintf(out, "Kind           : %s\n", m.Kind)
-			}
-			fmt.Fprintf(out, "Mode / Distro  : %s / %s (%s)\n", m.Mode, m.Distro, m.Arch)
-			if m.ProvidedGlibc != "" {
-				fmt.Fprintf(out, "Provided GLIBC : %s\n", m.ProvidedGlibc)
-			}
-			fmt.Fprintf(out, "Roots          : %s\n", strings.Join(m.Roots, ", "))
-			if m.AgainstHostGlibc != "" {
-				fmt.Fprintf(out, "Target GLIBC   : %s\n", m.AgainstHostGlibc)
-			}
-			if len(m.ExposeShims) > 0 {
-				fmt.Fprintf(out, "Expose Shims   : %s\n", strings.Join(m.ExposeShims, ", "))
-			}
-			fmt.Fprintf(out, "Packages (%d):\n", len(m.Packages))
-			for _, p := range m.Packages {
-				fmt.Fprintf(out, "  - %s %s (%s, %d bytes)\n", p.Package, p.Version, p.Architecture, p.Size)
-			}
-			return nil
-		},
-	}
-
-	var envName string
-	var forceABI, skipScripts, autoIsolate, noAutoIsolate bool
-	installCmd := &cobra.Command{
-		Use:   "install <bundle.tar.zst>",
-		Short: "Install an offline bundle into an environment",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, layout, err := resolveEnvLayout(envName)
-			if err != nil {
-				return err
-			}
-			useAutoIsolate := envName == "" && !noAutoIsolate
-			if cmd.Flags().Changed("auto-isolate") {
-				useAutoIsolate = autoIsolate && !noAutoIsolate
-			}
-			return installBundle(cmd, mgr, layout, args[0], installOpts{
-				ExplicitEnv: envName != "",
-				AutoIsolate: useAutoIsolate,
-				ForceABI:    forceABI,
-				SkipScripts: skipScripts,
-			})
-		},
-	}
-	installCmd.Flags().StringVar(&envName, "env", "", "target environment name")
-	installCmd.Flags().BoolVar(&forceABI, "force-abi", false, "bypass GLIBC host compatibility check")
-	installCmd.Flags().BoolVar(&skipScripts, "skip-scripts", false, "skip dpkg preinst/postinst maintainer scripts")
-	installCmd.Flags().BoolVar(&autoIsolate, "auto-isolate", true, "automatically route packages requiring newer GLIBC to a compatible isolated runtime")
-	installCmd.Flags().BoolVar(&noAutoIsolate, "no-auto-isolate", false, "disable automatic routing to isolated runtime on GLIBC mismatch")
-
-	bundleCmd.AddCommand(packCmd, inspectCmd, installCmd)
-	return bundleCmd
 }
 
 func parseSourceLines(lines []string) ([]repo.Source, error) {
@@ -1466,10 +1232,10 @@ func parseSourceLines(lines []string) ([]repo.Source, error) {
 func buildRuntimeCmd() *cobra.Command {
 	rtCmd := &cobra.Command{
 		Use:   "runtime",
-		Short: "Manage shared high-version GLIBC isolated runtimes for older hosts",
+		Short: "Manage the shared high-version GLIBC runtime for older hosts",
 	}
 
-	var outPath, distro, profile, mirror, configPath, deltaConfigPath string
+	var outPath, distro, mirror, baseConfigPath, deltaConfigPath string
 	var sourceLines, keyrings, againstPaths, exposeShims []string
 	var allowUnsigned, insecureTLS, includeUniverse, deltaMode bool
 	var workers int
@@ -1518,14 +1284,12 @@ func buildRuntimeCmd() *cobra.Command {
 			}
 			manifest, err := bundle.Pack(cmd.Context(), bundle.PackOptions{
 				Kind:              kind,
-				Profile:           profile,
-				Mode:              config.ModeIsolated,
 				Distro:            packDistro,
 				Mirror:            mirror,
 				IncludeUniverse:   includeUniverse,
 				Roots:             args,
 				Sources:           sources,
-				DefaultConfigPath: configPath,
+				DefaultConfigPath: baseConfigPath,
 				DeltaConfigPath:   deltaConfigPath,
 				BaseRuntimePaths:  againstPaths,
 				ExposeShims:       exposeShims,
@@ -1555,30 +1319,48 @@ func buildRuntimeCmd() *cobra.Command {
 		},
 	}
 	packCmd.Flags().StringVarP(&outPath, "output", "o", "", "output archive (.runtime.tar.zst or .runtime-delta.tar.zst)")
-	packCmd.Flags().StringVar(&distro, "distro", "noble", "preset Debian/Ubuntu codename (bookworm, trixie, jammy, noble)")
-	packCmd.Flags().StringVar(&mirror, "mirror", "tuna", "APT mirror preset ('tuna', 'official') or custom base URL")
-	packCmd.Flags().StringVar(&profile, "profile", "common", "runtime package set: common (CLI + Desktop/WebView/Qt deps), minimal (headless main-only), or full")
-	packCmd.Flags().BoolVar(&includeUniverse, "include-universe", false, "also fetch universe/contrib indexes (needed only for extra non-main packages)")
-	packCmd.Flags().BoolVar(&deltaMode, "delta", false, "pack only incremental packages from runtime-delta.list against runtime-default.list baseline")
-	packCmd.Flags().StringVar(&configPath, "config", "", "path to default runtime package list (default: config/runtime-default.list)")
-	packCmd.Flags().StringVar(&deltaConfigPath, "delta-config", "", "path to incremental runtime package list (default: config/runtime-delta.list)")
-	packCmd.Flags().StringArrayVar(&againstPaths, "against", nil, "existing .runtime.tar.zst (and optional sequential .runtime-delta.tar.zst) to pack an incremental delta against (repeatable)")
-	packCmd.Flags().StringArrayVar(&exposeShims, "expose-shim", nil, "CLI command name recommended to expose as a host shim when applying runtime-delta (repeatable)")
-	packCmd.Flags().StringArrayVar(&sourceLines, "source", nil, "custom APT source line (repeatable)")
-	packCmd.Flags().StringArrayVar(&keyrings, "keyring", nil, "PGP keyring file path (repeatable)")
-	packCmd.Flags().BoolVar(&allowUnsigned, "allow-unsigned", false, "allow repositories without GPG verification")
-	packCmd.Flags().BoolVar(&insecureTLS, "insecure-tls", false, "skip TLS verification")
-	packCmd.Flags().IntVar(&workers, "workers", 4, "concurrent download workers")
+	packCmd.Flags().StringVarP(&distro, "distro", "d", "noble", "preset Debian/Ubuntu codename (bookworm, trixie, jammy, noble)")
+	packCmd.Flags().StringVarP(&mirror, "mirror", "m", "tuna", "APT mirror preset ('tuna', 'official') or custom base URL")
+	packCmd.Flags().BoolVarP(&includeUniverse, "include-universe", "u", false, "also fetch universe/contrib indexes (needed only for extra non-main packages)")
+	packCmd.Flags().BoolVarP(&deltaMode, "delta", "D", false, "pack only incremental packages from runtime-delta.list against runtime-default.list baseline")
+	packCmd.Flags().StringVarP(&baseConfigPath, "base-config", "b", "", "override base runtime package list (default: config/runtime-default.list)")
+	packCmd.Flags().StringVarP(&deltaConfigPath, "delta-config", "c", "", "override delta runtime package list (default: config/runtime-delta.list)")
+	packCmd.Flags().StringArrayVarP(&againstPaths, "against", "a", nil, "existing .runtime.tar.zst (and optional sequential .runtime-delta.tar.zst) to pack an incremental delta against (repeatable)")
+	packCmd.Flags().StringArrayVarP(&exposeShims, "expose-shim", "e", nil, "CLI command name recommended to expose as a host shim when applying runtime-delta (repeatable)")
+	packCmd.Flags().StringArrayVarP(&sourceLines, "source", "s", nil, "custom APT source line (repeatable)")
+	packCmd.Flags().StringArrayVarP(&keyrings, "keyring", "k", nil, "PGP keyring file path (repeatable)")
+	packCmd.Flags().BoolVarP(&allowUnsigned, "allow-unsigned", "U", false, "allow repositories without GPG verification")
+	packCmd.Flags().BoolVarP(&insecureTLS, "insecure-tls", "t", false, "skip TLS verification")
+	packCmd.Flags().IntVarP(&workers, "workers", "w", 4, "concurrent download workers")
 
-	var rtName, rtBackend string
-	var rtForceABI, rtSkipScripts, rtExposeManifestShims bool
+	var rtBackend string
+	var rtForceABI, rtSkipScripts, rtExposeManifestShims, rtDeltaOnly bool
 	var rtExposeShims []string
 	importCmd := &cobra.Command{
-		Use:   "import <runtime.tar.zst | runtime-delta.tar.zst>",
+		Use:   "import [runtime.tar.zst | runtime-delta.tar.zst]",
 		Short: "Import an offline GLIBC runtime archive or apply an incremental runtime-delta patch",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			src := args[0]
+			mgr, err := newEnvManager()
+			if err != nil {
+				return err
+			}
+
+			var src string
+			if len(args) == 1 {
+				src = args[0]
+			} else {
+				_, hasRuntime, rErr := mgr.HasRuntime()
+				if rErr != nil {
+					return rErr
+				}
+				src, err = resolveDefaultRuntimeArchive(".", rtDeltaOnly, hasRuntime)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Auto-selected runtime archive: %s\n", src)
+			}
+
 			info, err := os.Stat(src)
 			if err != nil {
 				return err
@@ -1587,75 +1369,21 @@ func buildRuntimeCmd() *cobra.Command {
 				return fmt.Errorf("runtime import does not accept directories or loose .deb files; pass a .runtime.tar.zst or .runtime-delta.tar.zst archive")
 			}
 
-			manifest, err := bundle.Inspect(src)
-			if err != nil {
-				return err
-			}
-			if manifest.Kind != bundle.KindRuntime && manifest.Kind != bundle.KindRuntimeDelta {
-				return fmt.Errorf("archive %s has kind %q; runtime import only accepts %q or %q archives",
-					src, manifest.Kind, bundle.KindRuntime, bundle.KindRuntimeDelta)
-			}
-
-			mgr, err := newEnvManager()
-			if err != nil {
-				return err
-			}
-
-			envName := rtName
-			if envName == "" {
-				if manifest.Distro != "" {
-					envName = "runtime-" + manifest.Distro
-				} else if manifest.ProvidedGlibc != "" {
-					envName = "runtime-" + strings.ToLower(strings.ReplaceAll(manifest.ProvidedGlibc, "_", "-"))
-				} else {
-					envName = "runtime-glibc"
-				}
-			}
-
-			var layout config.EnvLayout
-			if manifest.Kind == bundle.KindRuntimeDelta {
-				layout, err = mgr.Get(envName)
-				if err != nil {
-					return fmt.Errorf("target runtime %q does not exist; import a base .runtime.tar.zst first", envName)
-				}
-				if layout.Config.Mode != config.ModeIsolated || !layout.Config.IsRuntime {
-					return fmt.Errorf("environment %q is not an isolated shared runtime (mode=%s, is_runtime=%v)",
-						envName, layout.Config.Mode, layout.Config.IsRuntime)
-				}
-			} else {
-				layout, err = mgr.Get(envName)
-				if err != nil {
-					layout, err = mgr.Create(envName, config.ModeIsolated, manifest.Distro, rtBackend)
-					if err != nil {
-						return err
-					}
-				} else if layout.Config.Mode != config.ModeIsolated {
-					return fmt.Errorf("environment %q exists with mode=%s (expected isolated)", envName, layout.Config.Mode)
-				}
-			}
-
-			var exposeList []string
-			exposeList = append(exposeList, rtExposeShims...)
-			if rtExposeManifestShims && len(manifest.ExposeShims) > 0 {
-				exposeList = append(exposeList, manifest.ExposeShims...)
-			}
-
 			opts := installOpts{
-				ExplicitEnv:          true,
-				ForceABI:             rtForceABI,
-				SkipScripts:          rtSkipScripts,
-				MarkRuntime:          true,
-				ExposeShims:          exposeList,
-				SkipSameVersionRoots: true,
+				ExplicitRuntime:     true,
+				ForceABI:            rtForceABI,
+				SkipScripts:         rtSkipScripts,
+				MarkRuntime:         true,
+				ExposeShims:         rtExposeShims,
+				ExposeManifestShims: rtExposeManifestShims,
+				RequireDelta:        rtDeltaOnly,
 			}
-			if manifest.Kind == bundle.KindRuntimeDelta {
-				opts.LockedPkgs = bundle.DefaultLockedRuntimeCorePackages()
-			}
-			if err := installBundle(cmd, mgr, layout, src, opts); err != nil {
+			manifest, err := installRuntimeArchive(cmd, mgr, src, rtBackend, cmd.Flags().Changed("backend"), opts)
+			if err != nil {
 				return err
 			}
 
-			updatedLayout, err := mgr.Get(envName)
+			updatedLayout, err := mgr.GetRuntime()
 			if err == nil {
 				if manifest.Kind == bundle.KindRuntimeDelta {
 					fmt.Fprintf(cmd.OutOrStdout(), "Applied incremental runtime patch to %q (provides %s).\n",
@@ -1668,20 +1396,23 @@ func buildRuntimeCmd() *cobra.Command {
 			return nil
 		},
 	}
-	importCmd.Flags().StringVar(&rtName, "name", "", "runtime environment name (default: runtime-<distro>)")
-	importCmd.Flags().StringVar(&rtBackend, "backend", config.BackendAuto, "runtime backend: auto, userns, proot, or prefix")
-	importCmd.Flags().BoolVar(&rtForceABI, "force-abi", false, "bypass GLIBC check")
-	importCmd.Flags().BoolVar(&rtSkipScripts, "skip-scripts", false, "skip maintainer scripts")
-	importCmd.Flags().StringArrayVar(&rtExposeShims, "expose-shim", nil, "explicitly expose CLI command(s) as host PATH shims (repeatable)")
-	importCmd.Flags().BoolVar(&rtExposeManifestShims, "expose-manifest-shims", false, "expose CLI commands listed in manifest.expose_shims")
+	importCmd.Flags().BoolVarP(&rtDeltaOnly, "delta", "D", false, "auto-select *.runtime-delta.tar.zst from current directory when no archive argument is given")
+	importCmd.Flags().StringVarP(&rtBackend, "backend", "b", config.BackendAuto, "runtime backend: auto, userns, or prefix")
+	importCmd.Flags().BoolVarP(&rtForceABI, "force-abi", "f", false, "bypass GLIBC/distro/core-lock checks")
+	importCmd.Flags().BoolVarP(&rtSkipScripts, "skip-scripts", "s", false, "skip maintainer scripts")
+	importCmd.Flags().StringArrayVarP(&rtExposeShims, "expose-shim", "e", nil, "explicitly expose CLI command(s) as host PATH shims (repeatable)")
+	importCmd.Flags().BoolVarP(&rtExposeManifestShims, "expose-manifest-shims", "E", false, "expose CLI commands listed in manifest.expose_shims")
 
-	var exposeEnv string
 	exposeCmd := &cobra.Command{
 		Use:   "expose <commands...>",
-		Short: "Expose selected CLI commands from an existing shared runtime as host PATH shims",
+		Short: "Expose selected CLI commands from the shared runtime as host PATH shims",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, layout, err := resolveTargetRuntime(exposeEnv)
+			mgr, err := newEnvManager()
+			if err != nil {
+				return err
+			}
+			layout, err := mgr.GetRuntime()
 			if err != nil {
 				return err
 			}
@@ -1708,15 +1439,17 @@ func buildRuntimeCmd() *cobra.Command {
 			return nil
 		},
 	}
-	exposeCmd.Flags().StringVar(&exposeEnv, "env", "", "target runtime name (optional if only one runtime is installed)")
 
-	var unexposeEnv string
 	unexposeCmd := &cobra.Command{
 		Use:   "unexpose <commands...>",
-		Short: "Remove exposed host PATH shims belonging to a shared runtime",
+		Short: "Remove exposed host PATH shims belonging to the shared runtime",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, layout, err := resolveTargetRuntime(unexposeEnv)
+			mgr, err := newEnvManager()
+			if err != nil {
+				return err
+			}
+			layout, err := mgr.GetRuntime()
 			if err != nil {
 				return err
 			}
@@ -1734,34 +1467,28 @@ func buildRuntimeCmd() *cobra.Command {
 			return nil
 		},
 	}
-	unexposeCmd.Flags().StringVar(&unexposeEnv, "env", "", "target runtime name (optional if only one runtime is installed)")
 
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "List available isolated environments and shared GLIBC runtimes",
+		Short: "Show the installed shared GLIBC runtime status",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			mgr, err := newEnvManager()
 			if err != nil {
 				return err
 			}
-			envs, err := mgr.List()
+			layout, err := mgr.GetRuntime()
 			if err != nil {
-				return err
+				fmt.Fprintln(cmd.OutOrStdout(), "No shared GLIBC runtime is installed.")
+				return nil
+			}
+			provided := layout.Config.ProvidedGlibc
+			if provided == "" {
+				_, provided, _ = deb.InspectGlibcInRoot(layout.RootFS)
 			}
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			fmt.Fprintln(w, "NAME\tRUNTIME\tDISTRO\tPROVIDED_GLIBC\tBOOTSTRAPPED\tBACKEND")
-			for _, e := range envs {
-				if e.Mode != config.ModeIsolated {
-					continue
-				}
-				layout := mgr.Paths.Layout(e)
-				provided := e.ProvidedGlibc
-				if provided == "" {
-					_, provided, _ = deb.InspectGlibcInRoot(layout.RootFS)
-				}
-				fmt.Fprintf(w, "%s\t%v\t%s\t%s\t%v\t%s\n",
-					e.Name, e.IsRuntime, e.Distro, provided, layout.IsBootstrapped(), e.Backend)
-			}
+			fmt.Fprintln(w, "NAME\tDISTRO\tPROVIDED_GLIBC\tBOOTSTRAPPED\tBACKEND")
+			fmt.Fprintf(w, "%s\t%s\t%s\t%v\t%s\n",
+				layout.Config.Name, layout.Config.Distro, provided, layout.IsBootstrapped(), layout.Config.Backend)
 			return w.Flush()
 		},
 	}
@@ -1770,255 +1497,43 @@ func buildRuntimeCmd() *cobra.Command {
 	return rtCmd
 }
 
-func resolveTargetRuntime(envName string) (*config.Manager, config.EnvLayout, error) {
-	mgr, err := newEnvManager()
-	if err != nil {
-		return nil, config.EnvLayout{}, err
-	}
-	if envName != "" {
-		layout, err := mgr.Get(envName)
-		if err != nil {
-			return nil, config.EnvLayout{}, err
-		}
-		if layout.Config.Mode != config.ModeIsolated || !layout.Config.IsRuntime {
-			return nil, config.EnvLayout{}, fmt.Errorf("environment %q is not an isolated shared runtime", envName)
-		}
-		return mgr, layout, nil
-	}
-	envs, err := mgr.List()
-	if err != nil {
-		return nil, config.EnvLayout{}, err
-	}
-	var runtimes []config.EnvConfig
-	for _, e := range envs {
-		if e.Mode == config.ModeIsolated && e.IsRuntime {
-			runtimes = append(runtimes, e)
+func resolveDefaultRuntimeArchive(dir string, deltaOnly, hasRuntime bool) (string, error) {
+	fullMatches, _ := filepath.Glob(filepath.Join(dir, "*.runtime.tar.zst"))
+	deltaMatches, _ := filepath.Glob(filepath.Join(dir, "*.runtime-delta.tar.zst"))
+	sort.Strings(fullMatches)
+	sort.Strings(deltaMatches)
+
+	if deltaOnly {
+		switch len(deltaMatches) {
+		case 1:
+			return deltaMatches[0], nil
+		case 0:
+			return "", fmt.Errorf("no *.runtime-delta.tar.zst found in %s; specify archive path explicitly", dir)
+		default:
+			return "", fmt.Errorf("multiple *.runtime-delta.tar.zst files found (%s); specify archive path explicitly", strings.Join(deltaMatches, ", "))
 		}
 	}
-	switch len(runtimes) {
-	case 0:
-		return nil, config.EnvLayout{}, fmt.Errorf("no shared runtime is installed; import one with 'apt-local runtime import'")
+
+	if !hasRuntime {
+		switch len(fullMatches) {
+		case 1:
+			return fullMatches[0], nil
+		case 0:
+			return "", fmt.Errorf("no *.runtime.tar.zst found in %s; specify archive path explicitly", dir)
+		default:
+			return "", fmt.Errorf("multiple *.runtime.tar.zst files found (%s); specify archive path explicitly", strings.Join(fullMatches, ", "))
+		}
+	}
+
+	all := append(append([]string(nil), fullMatches...), deltaMatches...)
+	switch len(all) {
 	case 1:
-		return mgr, mgr.Paths.Layout(runtimes[0]), nil
+		return all[0], nil
+	case 0:
+		return "", fmt.Errorf("no *.runtime.tar.zst or *.runtime-delta.tar.zst found in %s; specify archive path explicitly", dir)
 	default:
-		var names []string
-		for _, r := range runtimes {
-			names = append(names, r.Name)
-		}
-		sort.Strings(names)
-		return nil, config.EnvLayout{}, fmt.Errorf("multiple shared runtimes installed (%s); specify --env", strings.Join(names, ", "))
+		return "", fmt.Errorf("multiple runtime archives found (%s); specify archive path explicitly or pass -D for delta", strings.Join(all, ", "))
 	}
-}
-
-func buildServiceCmd() *cobra.Command {
-	svcCmd := &cobra.Command{
-		Use:   "service",
-		Short: "Manage userspace daemon services extracted from installed .deb packages",
-	}
-
-	var envName string
-	listCmd := &cobra.Command{
-		Use:   "list",
-		Short: "List registered services and their status",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(envName)
-			if err != nil {
-				return err
-			}
-			units, err := service.ListUnits(layout.DBDir)
-			if err != nil {
-				return err
-			}
-			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
-			fmt.Fprintln(w, "SERVICE\tPACKAGE\tSTATUS\tPID\tEXEC")
-			for _, u := range units {
-				st := service.GetStatus(layout, u)
-				state := "stopped"
-				pidStr := "-"
-				if st.Running {
-					state = "running"
-					pidStr = fmt.Sprintf("%d", st.PID)
-				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", u.Name, u.Package, state, pidStr, strings.Join(u.ExecStart, " "))
-			}
-			return w.Flush()
-		},
-	}
-	listCmd.Flags().StringVar(&envName, "env", "", "target environment name")
-
-	var startEnv string
-	startCmd := &cobra.Command{
-		Use:   "start <service>",
-		Short: "Start a registered service in the background",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(startEnv)
-			if err != nil {
-				return err
-			}
-			selfExe, err := os.Executable()
-			if err != nil {
-				return err
-			}
-			pid, err := service.StartDetached(layout, selfExe, args[0])
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Started service %q (pid=%d, log=%s)\n",
-				args[0], pid, service.LogFilePath(layout, args[0]))
-			return nil
-		},
-	}
-	startCmd.Flags().StringVar(&startEnv, "env", "", "target environment name")
-
-	var stopEnv string
-	stopCmd := &cobra.Command{
-		Use:   "stop <service>",
-		Short: "Stop a running service",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(stopEnv)
-			if err != nil {
-				return err
-			}
-			if err := service.Stop(layout, args[0]); err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Stopped service %q\n", args[0])
-			return nil
-		},
-	}
-	stopCmd.Flags().StringVar(&stopEnv, "env", "", "target environment name")
-
-	var restartEnv string
-	restartCmd := &cobra.Command{
-		Use:   "restart <service>",
-		Short: "Restart a service",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(restartEnv)
-			if err != nil {
-				return err
-			}
-			_ = service.Stop(layout, args[0])
-			selfExe, err := os.Executable()
-			if err != nil {
-				return err
-			}
-			pid, err := service.StartDetached(layout, selfExe, args[0])
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Restarted service %q (pid=%d)\n", args[0], pid)
-			return nil
-		},
-	}
-	restartCmd.Flags().StringVar(&restartEnv, "env", "", "target environment name")
-
-	var logsEnv string
-	var logLines int
-	logsCmd := &cobra.Command{
-		Use:   "logs <service>",
-		Short: "Show recent logs from a service",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(logsEnv)
-			if err != nil {
-				return err
-			}
-			txt, err := service.TailLogs(layout, args[0], logLines)
-			if err != nil {
-				return err
-			}
-			fmt.Fprint(cmd.OutOrStdout(), txt)
-			return nil
-		},
-	}
-	logsCmd.Flags().StringVar(&logsEnv, "env", "", "target environment name")
-	logsCmd.Flags().IntVarP(&logLines, "lines", "n", 50, "number of trailing lines to show")
-
-	var runEnv string
-	runSvcCmd := &cobra.Command{
-		Use:   "run <service>",
-		Short: "Run a service in the foreground",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, layout, err := resolveEnvLayout(runEnv)
-			if err != nil {
-				return err
-			}
-			unit, err := service.LoadUnit(layout.DBDir, args[0])
-			if err != nil {
-				return err
-			}
-			caps := aptruntime.DetectCapabilitiesWithLibexec(mgr.Paths.LibexecDir(version))
-			backend, err := aptruntime.SelectBackend(layout.Config.Backend, caps)
-			if err != nil {
-				return err
-			}
-			return service.RunForeground(cmd.Context(), layout, backend, unit)
-		},
-	}
-	runSvcCmd.Flags().StringVar(&runEnv, "env", "", "target environment name")
-
-	var exportEnv string
-	exportSystemdCmd := &cobra.Command{
-		Use:   "export-systemd <service>",
-		Short: "Export a systemd --user unit wrapper for host user session autostart",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, layout, err := resolveEnvLayout(exportEnv)
-			if err != nil {
-				return err
-			}
-			unit, err := service.LoadUnit(layout.DBDir, args[0])
-			if err != nil {
-				return err
-			}
-			selfExe, err := os.Executable()
-			if err != nil {
-				return err
-			}
-			outFile, err := service.ExportSystemdUserUnit(mgr.Paths, layout, selfExe, unit)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Exported systemd user unit: %s\nEnable with: systemctl --user daemon-reload && systemctl --user enable --now %s\n",
-				outFile, filepath.Base(outFile))
-			return nil
-		},
-	}
-	exportSystemdCmd.Flags().StringVar(&exportEnv, "env", "", "target environment name")
-
-	svcCmd.AddCommand(listCmd, startCmd, stopCmd, restartCmd, logsCmd, runSvcCmd, exportSystemdCmd)
-	return svcCmd
-}
-
-func buildInternalServiceRunCmd() *cobra.Command {
-	var envName string
-	cmd := &cobra.Command{
-		Use:    "__internal-service-run <service>",
-		Hidden: true,
-		Args:   cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			mgr, layout, err := resolveEnvLayout(envName)
-			if err != nil {
-				return err
-			}
-			unit, err := service.LoadUnit(layout.DBDir, args[0])
-			if err != nil {
-				return err
-			}
-			caps := aptruntime.DetectCapabilitiesWithLibexec(mgr.Paths.LibexecDir(version))
-			backend, err := aptruntime.SelectBackend(layout.Config.Backend, caps)
-			if err != nil {
-				return err
-			}
-			return service.RunForeground(cmd.Context(), layout, backend, unit)
-		},
-	}
-	cmd.Flags().StringVar(&envName, "env", "", "environment name")
-	return cmd
 }
 
 func buildDesktopCmd() *cobra.Command {
@@ -2027,12 +1542,12 @@ func buildDesktopCmd() *cobra.Command {
 		Short: "Manage exported GUI .desktop entries and icons",
 	}
 
-	var listEnv string
+	var listRuntime bool
 	listCmd := &cobra.Command{
 		Use:   "list",
-		Short: "List exported .desktop entries for an environment",
+		Short: "List exported .desktop entries",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(listEnv)
+			_, layout, err := resolveEnvLayout(listRuntime)
 			if err != nil {
 				return err
 			}
@@ -2046,14 +1561,14 @@ func buildDesktopCmd() *cobra.Command {
 			return nil
 		},
 	}
-	listCmd.Flags().StringVar(&listEnv, "env", "", "target environment name")
+	listCmd.Flags().BoolVarP(&listRuntime, "runtime", "r", false, "list desktop entries from the shared runtime environment")
 
-	var syncEnv string
+	var syncRuntime bool
 	syncCmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Re-export .desktop entries and icons for all installed packages",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(syncEnv)
+			_, layout, err := resolveEnvLayout(syncRuntime)
 			if err != nil {
 				return err
 			}
@@ -2081,14 +1596,14 @@ func buildDesktopCmd() *cobra.Command {
 			return nil
 		},
 	}
-	syncCmd.Flags().StringVar(&syncEnv, "env", "", "target environment name")
+	syncCmd.Flags().BoolVarP(&syncRuntime, "runtime", "r", false, "sync desktop entries from the shared runtime environment")
 
-	var cleanEnv string
+	var cleanRuntime bool
 	cleanCmd := &cobra.Command{
 		Use:   "clean",
-		Short: "Remove all exported .desktop entries and icons for an environment",
+		Short: "Remove all exported .desktop entries and icons",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, layout, err := resolveEnvLayout(cleanEnv)
+			_, layout, err := resolveEnvLayout(cleanRuntime)
 			if err != nil {
 				return err
 			}
@@ -2104,7 +1619,7 @@ func buildDesktopCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cleanCmd.Flags().StringVar(&cleanEnv, "env", "", "target environment name")
+	cleanCmd.Flags().BoolVarP(&cleanRuntime, "runtime", "r", false, "clean desktop entries from the shared runtime environment")
 
 	desktopCmd.AddCommand(listCmd, syncCmd, cleanCmd)
 	return desktopCmd
@@ -2113,21 +1628,20 @@ func buildDesktopCmd() *cobra.Command {
 func buildDoctorCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
-		Short: "Diagnose host kernel capabilities, GLIBC baseline, and PATH shims",
+		Short: "Diagnose host kernel capabilities, GLIBC baseline, shared runtime, and PATH shims",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			paths, err := config.ResolvePaths()
 			if err != nil {
 				return err
 			}
 			mgr := config.NewManager(paths)
-			caps := aptruntime.DetectCapabilitiesWithLibexec(paths.LibexecDir(version))
+			caps := aptruntime.DetectCapabilities()
 			libcPath, glibcVer, glibcErr := inspectHostGlibc()
 			shims, _ := shim.ListShims(paths.BinDir())
 
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "apt-local version : %s\n", version)
 			fmt.Fprintf(out, "OS / Arch         : %s / amd64\n", caps.GOOS)
-			fmt.Fprintf(out, "Active env        : %s\n", mgr.ActiveName())
 			fmt.Fprintf(out, "Data dir          : %s\n", paths.DataDir)
 			fmt.Fprintf(out, "Shim PATH dir     : %s (%d shims)\n", paths.BinDir(), len(shims))
 			if glibcErr == nil {
@@ -2135,12 +1649,13 @@ func buildDoctorCmd() *cobra.Command {
 			} else {
 				fmt.Fprintf(out, "Host GLIBC        : not detected (%v)\n", glibcErr)
 			}
+			if rt, rtErr := mgr.GetRuntime(); rtErr == nil {
+				fmt.Fprintf(out, "Shared runtime    : %s (distro=%s, provides=%s)\n", rt.Config.Name, rt.Config.Distro, rt.Config.ProvidedGlibc)
+			} else {
+				fmt.Fprintf(out, "Shared runtime    : not installed\n")
+			}
 			fmt.Fprintf(out, "UserNS            : %v (%s)\n", caps.UserNS, caps.UserNSNote)
 			fmt.Fprintf(out, "Kernel OverlayFS  : %v (%s)\n", caps.KernelOverlayFS, caps.OverlayNote)
-			fmt.Fprintf(out, "/dev/fuse         : %v\n", caps.FUSEDevice)
-			fmt.Fprintf(out, "ptrace allowed    : %v\n", caps.PtraceAllowed)
-			fmt.Fprintf(out, "Embedded PRoot    : %v (resolved: %s)\n", caps.EmbeddedPRoot, caps.PRootPath)
-			fmt.Fprintf(out, "Embedded FuseOvl  : %v (resolved: %s)\n", caps.EmbeddedFuseOvl, caps.FuseOverlayPath)
 
 			inPath := false
 			for _, p := range filepath.SplitList(os.Getenv("PATH")) {
@@ -2157,8 +1672,8 @@ func buildDoctorCmd() *cobra.Command {
 	}
 }
 
-func executeCommand(ctx context.Context, envName, backendOverride string, gui bool, command string, args []string, allowShimRoute bool) (int, error) {
-	mgr, layout, err := resolveCommandEnvLayout(envName, command, allowShimRoute)
+func executeCommand(ctx context.Context, useRuntime bool, backendOverride string, gui bool, command string, args []string, allowShimRoute bool) (int, error) {
+	mgr, layout, err := resolveCommandEnvLayout(useRuntime, command, allowShimRoute)
 	if err != nil {
 		return 1, err
 	}
@@ -2169,13 +1684,14 @@ func executeCommand(ctx context.Context, envName, backendOverride string, gui bo
 	if backendOverride != "" {
 		preferred = backendOverride
 	}
-	caps := aptruntime.DetectCapabilitiesWithLibexec(mgr.Paths.LibexecDir(version))
+	caps := aptruntime.DetectCapabilities()
 	backend, err := aptruntime.SelectBackend(preferred, caps)
 	if err != nil {
 		return 1, err
 	}
 	aptruntime.Debugf("executeCommand env=%s mode=%s backend=%s cmd=%q", layout.Config.Name, layout.Config.Mode, backend.Name(), command)
 	cwd, _ := os.Getwd()
+	_ = mgr
 	return backend.Exec(ctx, aptruntime.ExecSpec{
 		Layout:         layout,
 		Command:        command,
@@ -2186,18 +1702,18 @@ func executeCommand(ctx context.Context, envName, backendOverride string, gui bo
 	})
 }
 
-func resolveCommandEnvLayout(envName, command string, allowShimRoute bool) (*config.Manager, config.EnvLayout, error) {
-	mgr, layout, err := resolveEnvLayout(envName)
+func resolveCommandEnvLayout(useRuntime bool, command string, allowShimRoute bool) (*config.Manager, config.EnvLayout, error) {
+	mgr, layout, err := resolveEnvLayout(useRuntime)
 	if err != nil {
 		return nil, config.EnvLayout{}, err
 	}
-	if !allowShimRoute || envName != "" || os.Getenv("APT_LOCAL_ENV") != "" {
+	if !allowShimRoute || useRuntime {
 		return mgr, layout, nil
 	}
 	if !commandExistsInRootFS(layout.RootFS, command) {
-		if boundEnv := shim.LookupBinding(mgr.Paths.ShimsMapFile(), filepath.Base(command)); boundEnv != "" && boundEnv != layout.Config.Name {
-			if boundLayout, bErr := mgr.Get(boundEnv); bErr == nil {
-				return mgr, boundLayout, nil
+		if boundEnv := shim.LookupBinding(mgr.Paths.ShimsMapFile(), filepath.Base(command)); boundEnv == config.RuntimeEnvName {
+			if rtLayout, rtErr := mgr.GetRuntime(); rtErr == nil {
+				return mgr, rtLayout, nil
 			}
 		}
 	}
@@ -2225,15 +1741,11 @@ func newEnvManager() (*config.Manager, error) {
 	return config.NewManager(paths), nil
 }
 
-func resolveEnvLayout(envName string) (*config.Manager, config.EnvLayout, error) {
+func resolveEnvLayout(useRuntime bool) (*config.Manager, config.EnvLayout, error) {
 	mgr, err := newEnvManager()
 	if err != nil {
 		return nil, config.EnvLayout{}, err
 	}
-	if envName == "" {
-		layout, err := mgr.EnsureDefault()
-		return mgr, layout, err
-	}
-	layout, err := mgr.Get(envName)
+	layout, err := mgr.ResolveEnv(useRuntime)
 	return mgr, layout, err
 }
