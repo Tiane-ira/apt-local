@@ -30,7 +30,7 @@ func TestExportAndRemoveDesktopEntry(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(desktopSrc), 0o755)
 	_ = os.MkdirAll(filepath.Dir(iconSrc), 0o755)
 	_ = os.WriteFile(iconSrc, []byte("PNG"), 0o644)
-	_ = os.WriteFile(desktopSrc, []byte("[Desktop Entry]\nName=Demo\nTryExec=/usr/bin/demo\nExec=/usr/bin/demo %U\nIcon=/usr/share/pixmaps/demo.png\nType=Application\n"), 0o644)
+	_ = os.WriteFile(desktopSrc, []byte("[Desktop Entry]\nName=Demo\nTryExec=/usr/bin/demo\nDBusActivatable=true\nExec=/usr/bin/demo %U\nIcon=/usr/share/pixmaps/demo.png\nType=Application\n"), 0o644)
 
 	files := []string{
 		"/usr/share/applications/demo.desktop",
@@ -49,8 +49,8 @@ func TestExportAndRemoveDesktopEntry(t *testing.T) {
 		t.Fatalf("read exported desktop: %v", err)
 	}
 	txt := string(content)
-	if strings.Contains(txt, "TryExec=") {
-		t.Fatalf("TryExec should be stripped, got:\n%s", txt)
+	if strings.Contains(txt, "TryExec=") || strings.Contains(txt, "DBusActivatable=") {
+		t.Fatalf("TryExec and DBusActivatable should be stripped, got:\n%s", txt)
 	}
 	if !strings.Contains(txt, "Exec=/usr/local/bin/apt-local run --runtime --gui -- /usr/bin/demo %U") {
 		t.Fatalf("unexpected rewritten Exec line:\n%s", txt)

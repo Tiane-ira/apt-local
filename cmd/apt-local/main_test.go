@@ -1466,3 +1466,162 @@ func TestCLIRuntimeAutoDiscoverDefaultArchivesAndConfig(t *testing.T) {
 		t.Fatalf("expected qtool shim exposed with -E: %v", err)
 	}
 }
+
+func TestCLIAutostartCommandsAndUninstallCleanup(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("APT_LOCAL_CONFIG_DIR", filepath.Join(base, "cfg"))
+	t.Setenv("APT_LOCAL_CACHE_DIR", filepath.Join(base, "cache"))
+	t.Setenv("APT_LOCAL_DATA_DIR", filepath.Join(base, "data"))
+	t.Setenv("APT_LOCAL_STATE_DIR", filepath.Join(base, "state"))
+	t.Setenv("APT_LOCAL_HOST_XDG_DATA_HOME", filepath.Join(base, "host-xdg-data"))
+	t.Setenv("APT_LOCAL_HOST_XDG_CONFIG_HOME", filepath.Join(base, "host-xdg-config"))
+
+	runCLI := func(args ...string) (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := buildRootCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	mgr, err := newEnvManager()
+	if err != nil {
+		t.Fatalf("newEnvManager: %v", err)
+	}
+	rtLayout, err := mgr.EnsureRuntime("noble", config.BackendAuto)
+	if err != nil {
+		t.Fatalf("EnsureRuntime: %v", err)
+	}
+	appDeb := makeTestDebBytes(t, "shot-app", "1.0-1", "", map[string]string{
+		"./usr/bin/shot-app":                           "#!/bin/sh\necho ok\n",
+		"./usr/share/applications/shot-app.desktop":    "[Desktop Entry]\nType=Application\nName=Shot App\nExec=/usr/bin/shot-app %f\n",
+	})
+	debPath := filepath.Join(base, "shot-app.deb")
+	if err := os.WriteFile(debPath, appDeb, 0o644); err != nil {
+		t.Fatalf("write deb: %v", err)
+	}
+	if out, err := runCLI("install", "-r", "-s", debPath); err != nil {
+		t.Fatalf("install -r failed: %v\n%s", err, out)
+	}
+	_ = rtLayout
+
+	// Auto-detects runtime environment via shims.json / RootFS even without -r.
+	enOut, err := runCLI("autostart", "enable", "shot-app", "--delay", "7", "--", "--background")
+	if err != nil {
+		t.Fatalf("autostart enable failed: %v\n%s", err, enOut)
+	}
+	if !strings.Contains(enOut, "Enabled autostart") || !strings.Contains(enOut, "delay=7s") {
+		t.Fatalf("unexpected enable output:\n%s", enOut)
+	}
+
+	listOut, err := runCLI("autostart", "list")
+	if err != nil {
+		t.Fatalf("autostart list failed: %v\n%s", err, listOut)
+	}
+	if !strings.Contains(listOut, "runtime") || !strings.Contains(listOut, "shot-app") {
+		t.Fatalf("unexpected list output:\n%s", listOut)
+	}
+
+	autostartFile := filepath.Join(base, "host-xdg-config", "autostart", "apt-local-runtime-shot-app.desktop")
+	raw, err := os.ReadFile(autostartFile)
+	if err != nil {
+		t.Fatalf("read autostart file: %v", err)
+	}
+	if !strings.Contains(string(raw), "run --runtime --gui --delay 7 -- /usr/bin/shot-app --background") ||
+		!strings.Contains(string(raw), "X-AptLocal-Package=shot-app") {
+		t.Fatalf("unexpected autostart file contents:\n%s", string(raw))
+	}
+
+	// Uninstalling the package automatically cleans up its autostart entry.
+	if out, err := runCLI("remove", "-r", "-s", "shot-app"); err != nil {
+		t.Fatalf("remove -r failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(autostartFile); !os.IsNotExist(err) {
+		t.Fatalf("expected autostart entry removed on package uninstall, err=%v", err)
+	}
+}
+
+func TestCLICompletionInstallAndDynamicArgs(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("APT_LOCAL_CONFIG_DIR", filepath.Join(base, "cfg"))
+	t.Setenv("APT_LOCAL_CACHE_DIR", filepath.Join(base, "cache"))
+	t.Setenv("APT_LOCAL_DATA_DIR", filepath.Join(base, "data"))
+	t.Setenv("APT_LOCAL_STATE_DIR", filepath.Join(base, "state"))
+	t.Setenv("APT_LOCAL_HOST_XDG_DATA_HOME", filepath.Join(base, "host-xdg-data"))
+	t.Setenv("APT_LOCAL_HOST_XDG_CONFIG_HOME", filepath.Join(base, "host-xdg-config"))
+	t.Setenv("BASH_COMPLETION_USER_DIR", "")
+
+	runCLI := func(args ...string) (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := buildRootCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	mgr, err := newEnvManager()
+	if err != nil {
+		t.Fatalf("newEnvManager: %v", err)
+	}
+	if _, err := mgr.EnsureRuntime("noble", config.BackendAuto); err != nil {
+		t.Fatalf("EnsureRuntime: %v", err)
+	}
+
+	appDeb := makeTestDebBytes(t, "demo-cli", "1.0-1", "", map[string]string{
+		"./usr/bin/demo-cli": "#!/bin/sh\necho ok\n",
+	})
+	debPath := filepath.Join(base, "demo-cli.deb")
+	if err := os.WriteFile(debPath, appDeb, 0o644); err != nil {
+		t.Fatalf("write deb: %v", err)
+	}
+	if out, err := runCLI("install", "-r", "-s", debPath); err != nil {
+		t.Fatalf("install -r failed: %v\n%s", err, out)
+	}
+
+	// Dynamic completion for `remove -r` returns installed runtime package names.
+	compPkg, err := runCLI("__complete", "remove", "-r", "")
+	if err != nil {
+		t.Fatalf("__complete remove -r failed: %v\n%s", err, compPkg)
+	}
+	if !strings.Contains(compPkg, "demo-cli") {
+		t.Fatalf("expected demo-cli in remove -r completions, got:\n%s", compPkg)
+	}
+
+	// Dynamic completion for `run -r` returns runtime commands.
+	compRun, err := runCLI("__complete", "run", "-r", "demo")
+	if err != nil {
+		t.Fatalf("__complete run -r failed: %v\n%s", err, compRun)
+	}
+	if !strings.Contains(compRun, "demo-cli") {
+		t.Fatalf("expected demo-cli in run -r completions, got:\n%s", compRun)
+	}
+
+	// Dynamic completion for `run --backend` returns backend options.
+	compBackend, err := runCLI("__complete", "run", "--backend", "")
+	if err != nil {
+		t.Fatalf("__complete run --backend failed: %v\n%s", err, compBackend)
+	}
+	if !strings.Contains(compBackend, "userns") || !strings.Contains(compBackend, "prefix") {
+		t.Fatalf("expected backend choices in completions, got:\n%s", compBackend)
+	}
+
+	// `completion install --shell bash` writes XDG user bash completion file.
+	instOut, err := runCLI("completion", "install", "--shell", "bash")
+	if err != nil {
+		t.Fatalf("completion install failed: %v\n%s", err, instOut)
+	}
+	bashCompFile := filepath.Join(base, "host-xdg-data", "bash-completion", "completions", "apt-local")
+	data, err := os.ReadFile(bashCompFile)
+	if err != nil {
+		t.Fatalf("read installed bash completion %s: %v", bashCompFile, err)
+	}
+	if !strings.Contains(string(data), "__start_apt-local") && !strings.Contains(string(data), "apt-local") {
+		t.Fatalf("unexpected bash completion content:\n%s", string(data))
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
@@ -52,6 +53,15 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	extraEnv = appendLocaleEnv(spec.Layout, extraEnv)
 	spec.Args = AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, u.Name())
 
+	if spec.Layout.Config.Mode != config.ModeIsolated && u.UseKernelOverlay && spec.Layout.WorkDir != "" && spec.OvlWorkDir == "" {
+		if mkErr := os.MkdirAll(spec.Layout.WorkDir, 0o755); mkErr == nil {
+			if ovlDir, tmpErr := os.MkdirTemp(spec.Layout.WorkDir, "ovl-run-*"); tmpErr == nil {
+				spec.OvlWorkDir = ovlDir
+				defer os.RemoveAll(ovlDir)
+			}
+		}
+	}
+
 	payload, err := json.Marshal(spec)
 	if err != nil {
 		return 1, fmt.Errorf("marshal exec spec: %w", err)
@@ -61,6 +71,11 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	if err != nil {
 		return 1, fmt.Errorf("resolve executable: %w", err)
 	}
+
+	// Pin this goroutine to its OS thread so Pdeathsig fires only when this Exec invocation dies,
+	// not when an arbitrary Go scheduler M thread exits.
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
 
 	cmd := exec.CommandContext(ctx, exe, "__internal-exec")
 	cmd.Stdin = os.Stdin
@@ -86,6 +101,7 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 			{ContainerID: containerGID, HostID: hostGID, Size: 1},
 		},
 		GidMappingsEnableSetgroups: false,
+		Pdeathsig:                  syscall.SIGTERM,
 	}
 	if containerUID != 0 {
 		sysProcAttr.AmbientCaps = []uintptr{
@@ -97,7 +113,39 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	}
 	cmd.SysProcAttr = sysProcAttr
 
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return 1, fmt.Errorf("userns exec %s: %w", spec.Command, err)
+	}
+
+	// Trap SIGINT so Ctrl+C in interactive shells doesn't kill the wrapper before the child,
+	// and forward SIGTERM/SIGHUP so desktop/session termination shuts down the child cleanly.
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	stopSig := make(chan struct{})
+	sigDone := make(chan struct{})
+	go func() {
+		defer close(sigDone)
+		for {
+			select {
+			case sig := <-sigCh:
+				if sig == syscall.SIGINT {
+					continue
+				}
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(sig)
+				}
+			case <-stopSig:
+				return
+			}
+		}
+	}()
+
+	err = cmd.Wait()
+	signal.Stop(sigCh)
+	close(stopSig)
+	<-sigDone
+
+	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return exitErr.ExitCode(), nil
 		}
@@ -138,7 +186,11 @@ func RunInternalExec() error {
 			return err
 		}
 	} else {
-		if err := setupHostAwareRoot(stage, spec.Layout, spec.UseKernelOvl); err != nil {
+		ovlWorkRoot := spec.OvlWorkDir
+		if ovlWorkRoot == "" {
+			ovlWorkRoot = spec.Layout.WorkDir
+		}
+		if err := setupHostAwareRoot(stage, spec.Layout, ovlWorkRoot, spec.UseKernelOvl); err != nil {
 			return err
 		}
 	}
@@ -196,7 +248,7 @@ func setupIsolatedRoot(stage, rootfs string) error {
 	return nil
 }
 
-func setupHostAwareRoot(stage string, layout config.EnvLayout, useKernelOvl bool) error {
+func setupHostAwareRoot(stage string, layout config.EnvLayout, ovlWorkRoot string, useKernelOvl bool) error {
 	topDirs := []string{"usr", "lib", "lib64", "lib32", "libx32", "bin", "sbin", "etc", "opt", "var"}
 	for _, name := range topDirs {
 		hostPath := "/" + name
@@ -233,7 +285,7 @@ func setupHostAwareRoot(stage string, layout config.EnvLayout, useKernelOvl bool
 			if err := os.MkdirAll(userPath, 0o755); err != nil {
 				return fmt.Errorf("mkdir user upper %s: %w", userPath, err)
 			}
-			workDir := filepath.Join(layout.WorkDir, "ovl-"+name)
+			workDir := filepath.Join(ovlWorkRoot, "ovl-"+name)
 			if err := os.MkdirAll(workDir, 0o755); err != nil {
 				return fmt.Errorf("mkdir ovl work %s: %w", workDir, err)
 			}
@@ -241,7 +293,7 @@ func setupHostAwareRoot(stage string, layout config.EnvLayout, useKernelOvl bool
 				continue
 			}
 			Debugf("userns overlayfs failed for /%s, trying subdir overlay", name)
-			if err := setupSubdirOverlay(hostPath, userPath, stagePath, layout.WorkDir, name); err == nil {
+			if err := setupSubdirOverlay(hostPath, userPath, stagePath, ovlWorkRoot, name); err == nil {
 				continue
 			}
 		}
@@ -476,15 +528,18 @@ func mountRuntimeDirs(stage string, spec ExecSpec) error {
 	}
 
 	if spec.GUIPassthrough {
-		if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
-			bindDirIfPresent(xdg, filepath.Join(stage, strings.TrimPrefix(xdg, "/")))
+		xdg := os.Getenv("XDG_RUNTIME_DIR")
+		xdgMounted := false
+		if xdg != "" {
+			xdgMounted = bindDirIfPresent(xdg, filepath.Join(stage, strings.TrimPrefix(xdg, "/")))
 		}
-		if xauth := os.Getenv("XAUTHORITY"); xauth != "" {
+		if xauth := os.Getenv("XAUTHORITY"); xauth != "" && (!xdgMounted || !isPathWithin(xauth, xdg)) {
 			bindFileIfPresent(xauth, filepath.Join(stage, strings.TrimPrefix(xauth, "/")))
 		}
-		if dbusSock := DBusUnixSocketPath(EffectiveDBusSessionAddress()); dbusSock != "" {
+		if dbusSock := DBusUnixSocketPath(EffectiveDBusSessionAddress()); dbusSock != "" && (!xdgMounted || !isPathWithin(dbusSock, xdg)) {
 			bindFileIfPresent(dbusSock, filepath.Join(stage, strings.TrimPrefix(dbusSock, "/")))
 		}
+		bindFileIfPresent("/run/dbus/system_bus_socket", filepath.Join(stage, "run", "dbus", "system_bus_socket"))
 		if spec.Layout.Config.Mode == config.ModeIsolated {
 			if _, err := os.Stat("/etc/machine-id"); err == nil {
 				bindFileIfPresent("/etc/machine-id", filepath.Join(stage, "etc", "machine-id"))
@@ -525,15 +580,28 @@ func mountDevices(stage string, gui bool) error {
 	return nil
 }
 
-func bindDirIfPresent(src, dst string) {
+func bindDirIfPresent(src, dst string) bool {
 	info, err := os.Stat(src)
 	if err != nil || !info.IsDir() {
-		return
+		return false
 	}
 	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return
+		return false
 	}
-	_ = syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, "")
+	return syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, "") == nil
+}
+
+func isPathWithin(target, base string) bool {
+	if target == "" || base == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(target)
+	cleanBase := filepath.Clean(base)
+	if cleanTarget == cleanBase {
+		return true
+	}
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func bindDirReadOnlyIfPresent(src, dst string) {
@@ -555,11 +623,13 @@ func bindFileIfPresent(src, dst string) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return
 	}
-	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
+	if _, lerr := os.Lstat(dst); lerr != nil {
+		f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return
+		}
+		_ = f.Close()
 	}
-	_ = f.Close()
 	_ = syscall.Mount(src, dst, "", syscall.MS_BIND, "")
 }
 

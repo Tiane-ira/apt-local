@@ -30,6 +30,7 @@ type ExecSpec struct {
 	GUIPassthrough bool             `json:"gui_passthrough"`
 	FakeRoot       bool             `json:"fake_root,omitempty"`
 	UseKernelOvl   bool             `json:"use_kernel_ovl"`
+	OvlWorkDir     string           `json:"ovl_work_dir,omitempty"`
 }
 
 // Backend executes commands inside a virtualized or prefixed environment.

@@ -121,8 +121,8 @@ func rewriteDesktopEntry(content, selfExe string, layout config.EnvLayout, iconF
 		line := strings.TrimSuffix(scanner.Text(), "\r")
 		trimmed := strings.TrimSpace(line)
 
-		if strings.HasPrefix(trimmed, "TryExec=") {
-			// Host desktop launcher checks TryExec on host FS, which hides virtualized apps.
+		if strings.HasPrefix(trimmed, "TryExec=") || strings.HasPrefix(trimmed, "DBusActivatable=") {
+			// Host desktop launcher checks TryExec on host FS or bypasses Exec via D-Bus activation.
 			continue
 		}
 		if strings.HasPrefix(trimmed, "Exec=") {

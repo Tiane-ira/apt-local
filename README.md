@@ -24,11 +24,18 @@ chmod +x ~/.local/bin/apt-local
 export PATH="$HOME/.local/bin:$HOME/.local/share/apt-local/bin:$PATH"
 ```
 
-安装前建议执行一次自检，确认宿主机内核能力（`UserNS`、`OverlayFS`、宿主机 `GLIBC` 版本）及 `PATH`：
+安装前建议执行一次自检，确认宿主机内核能力（`UserNS`、`OverlayFS`、宿主机 `GLIBC` 版本）、`PATH` 与补全状态：
 
 ```bash
 apt-local doctor
+
+# 一键安装 Shell 自动补全（支持 bash / zsh / fish，默认自动识别 $SHELL）
+apt-local completion install
+# bash 当前会话立即生效：
+source ~/.local/share/bash-completion/completions/apt-local
 ```
+
+若需手动导出补全脚本，也可使用 `apt-local completion <bash|zsh|fish|powershell>`。
 
 ---
 
@@ -104,7 +111,7 @@ apt-local runtime unexpose python3
 
 #### 2) GUI 桌面应用
 
-安装包含 `/usr/share/applications/*.desktop` 与图标的 `.deb` 包时，`apt-local` 会自动改写 `Exec=` 并导出到宿主机 `~/.local/share/applications/` 与 `~/.local/share/icons/`：
+安装包含 `/usr/share/applications/*.desktop` 与图标的 `.deb` 包时，`apt-local` 会自动改写 `Exec=`（剥离 `TryExec=` 与 `DBusActivatable=`）并导出到宿主机 `~/.local/share/applications/` 与 `~/.local/share/icons/`，同时自动透传 X11/Wayland、会话与系统 D-Bus、字体配置、输入法（`fcitx5`/`ibus`）及用户态 `org.freedesktop.secrets` 凭据服务兜底：
 
 ```bash
 apt-local run --gui myapp
@@ -112,6 +119,24 @@ apt-local desktop list
 apt-local desktop sync
 apt-local desktop clean
 ```
+
+#### 3) 开机自启动（`autostart`）
+
+对于需要开机自动后台启动的应用，建议使用 `apt-local autostart` 写入 `~/.config/autostart/`（自动生成带 `--gui` 与登录延迟保护 `--delay` 的 `.desktop` 启动器并赋予 `0755` 权限，避免登录初期与会话总线/桌面门户竞态，且卸载软件包时自动清理）：
+
+```bash
+# 为已安装应用开启自启动（自动识别 default / runtime 环境，默认登录后延迟 5 秒启动）
+apt-local autostart enable utools
+
+# 透传应用自身后台启动参数（如 mark-shot 的 --background）
+apt-local autostart enable mark-shot -- --background
+
+# 查看与关闭由 apt-local 管理的自启动项
+apt-local autostart list
+apt-local autostart disable mark-shot
+```
+
+> 也可直接使用 `apt-local run --gui --delay 5 -- <cmd>` 在启动前等待指定秒数并检查显示与会话 D-Bus 就绪。
 
 ---
 
@@ -124,7 +149,7 @@ apt-local install ./myapp_2.0-1_amd64.deb
 # 卸载软件包（检查反向依赖，保留配置文件 conffiles；操作 runtime 加 --runtime）
 apt-local remove myapp
 
-# 彻底清除软件包及其配置文件、桌面入口
+# 彻底清除软件包及其配置文件、桌面入口与自启动项
 apt-local purge myapp
 
 # 清理不再被任何手动安装包依赖的孤立依赖包

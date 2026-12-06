@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -92,8 +93,10 @@ func buildRootCmd() *cobra.Command {
 		buildShellCmd(),
 		buildRuntimeCmd(),
 		buildDesktopCmd(),
+		buildAutostartCmd(),
 		buildDoctorCmd(),
 	)
+	configureCompletions(rootCmd)
 	return rootCmd
 }
 
@@ -978,6 +981,7 @@ func uninstallPackages(cmd *cobra.Command, useRuntime bool, pkgNames []string, p
 		if err != nil {
 			return err
 		}
+		desktop.RemovePackageAutostarts(layout.Config.Name, pkgName, files)
 		conffiles, _ := store.ReadConffiles(pkgName)
 		var preserveSet map[string]bool
 		if !purge && len(conffiles) > 0 {
@@ -1173,11 +1177,15 @@ func buildListCmd() *cobra.Command {
 func buildRunCmd() *cobra.Command {
 	var backend string
 	var useRuntime, gui bool
+	var delay int
 	cmd := &cobra.Command{
 		Use:   "run <command> [args...]",
 		Short: "Run a command inside the local or shared runtime environment",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := waitAutostartDelay(cmd.Context(), delay, gui); err != nil {
+				return err
+			}
 			code, err := executeCommand(cmd.Context(), useRuntime, backend, gui, args[0], args[1:], !useRuntime)
 			if err != nil {
 				return err
@@ -1192,6 +1200,7 @@ func buildRunCmd() *cobra.Command {
 	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "run inside the shared runtime environment")
 	cmd.Flags().StringVarP(&backend, "backend", "b", "", "override runtime backend (auto, userns, prefix)")
 	cmd.Flags().BoolVarP(&gui, "gui", "g", false, "enable X11/Wayland/D-Bus/GPU device passthrough")
+	cmd.Flags().IntVar(&delay, "delay", 0, "wait N seconds before launching (useful for desktop autostart)")
 	return cmd
 }
 
@@ -1631,6 +1640,180 @@ func buildDesktopCmd() *cobra.Command {
 	return desktopCmd
 }
 
+func buildAutostartCmd() *cobra.Command {
+	autostartCmd := &cobra.Command{
+		Use:   "autostart",
+		Short: "Manage XDG desktop login autostart entries for installed apps",
+	}
+
+	var enableRuntime bool
+	var delaySec int
+	var displayName string
+	enableCmd := &cobra.Command{
+		Use:   "enable <app-or-command> [-- args...]",
+		Short: "Enable login autostart for an installed application or command",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mgr, layout, err := resolveAutostartEnvLayout(enableRuntime, args[0])
+			if err != nil {
+				return err
+			}
+			selfExe, err := os.Executable()
+			if err != nil {
+				return err
+			}
+			pkgName := findOwningPackageForTarget(layout, args[0])
+			entry, err := desktop.EnableAutostart(desktop.AutostartSpec{
+				Layout:      layout,
+				SelfExe:     selfExe,
+				Target:      args[0],
+				PackageName: pkgName,
+				ExtraArgs:   args[1:],
+				DelaySec:    delaySec,
+				DisplayName: displayName,
+			})
+			if err != nil {
+				return err
+			}
+			_ = mgr
+			fmt.Fprintf(cmd.OutOrStdout(), "Enabled autostart for %q in %s (delay=%ds): %s\n",
+				entry.Name, entry.Env, max(delaySec, 0), entry.Path)
+			return nil
+		},
+	}
+	enableCmd.Flags().BoolVarP(&enableRuntime, "runtime", "r", false, "target the shared runtime environment")
+	enableCmd.Flags().IntVar(&delaySec, "delay", desktop.DefaultAutostartDelay, "seconds to wait after login before starting the app")
+	enableCmd.Flags().StringVar(&displayName, "name", "", "override display Name in the autostart .desktop entry")
+
+	var disableRuntime bool
+	disableCmd := &cobra.Command{
+		Use:   "disable <app-or-command>",
+		Short: "Disable and remove an apt-local managed autostart entry",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			envFilter := ""
+			if disableRuntime {
+				envFilter = config.RuntimeEnvName
+			}
+			removed, err := desktop.DisableAutostart(envFilter, args[0])
+			if err != nil {
+				return err
+			}
+			for _, e := range removed {
+				fmt.Fprintf(cmd.OutOrStdout(), "Disabled autostart (%s): %s\n", e.Env, e.Path)
+			}
+			return nil
+		},
+	}
+	disableCmd.Flags().BoolVarP(&disableRuntime, "runtime", "r", false, "only remove entries belonging to the shared runtime environment")
+
+	var listRuntime bool
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List apt-local managed autostart entries",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			envFilter := ""
+			if listRuntime {
+				envFilter = config.RuntimeEnvName
+			}
+			entries, err := desktop.ListAutostarts(envFilter)
+			if err != nil {
+				return err
+			}
+			if len(entries) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "No apt-local autostart entries configured.")
+				return nil
+			}
+			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
+			fmt.Fprintln(w, "ENV\tNAME\tCOMMAND\tPACKAGE\tFILE")
+			for _, e := range entries {
+				pkg := e.PackageName
+				if pkg == "" {
+					pkg = "-"
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", e.Env, e.Name, e.Command, pkg, e.Path)
+			}
+			return w.Flush()
+		},
+	}
+	listCmd.Flags().BoolVarP(&listRuntime, "runtime", "r", false, "list autostart entries from the shared runtime environment")
+
+	autostartCmd.AddCommand(enableCmd, disableCmd, listCmd)
+	return autostartCmd
+}
+
+func waitAutostartDelay(ctx context.Context, delaySec int, gui bool) error {
+	if delaySec <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(time.Duration(delaySec) * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+	}
+	if gui {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if aptruntime.HasDisplaySession() && aptruntime.EffectiveDBusSessionAddress() != "" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+	}
+	return nil
+}
+
+func resolveAutostartEnvLayout(useRuntime bool, target string) (*config.Manager, config.EnvLayout, error) {
+	mgr, layout, err := resolveEnvLayout(useRuntime)
+	if err != nil {
+		return nil, config.EnvLayout{}, err
+	}
+	if useRuntime {
+		return mgr, layout, nil
+	}
+	if desktop.TargetExistsInEnv(layout, target) {
+		return mgr, layout, nil
+	}
+	if boundEnv := shim.LookupBinding(mgr.Paths.ShimsMapFile(), filepath.Base(target)); boundEnv == config.RuntimeEnvName {
+		if rtLayout, rtErr := mgr.GetRuntime(); rtErr == nil && desktop.TargetExistsInEnv(rtLayout, target) {
+			return mgr, rtLayout, nil
+		}
+	}
+	if rtLayout, rtErr := mgr.GetRuntime(); rtErr == nil && desktop.TargetExistsInEnv(rtLayout, target) {
+		return mgr, rtLayout, nil
+	}
+	return mgr, layout, nil
+}
+
+func findOwningPackageForTarget(layout config.EnvLayout, target string) string {
+	store := db.NewStore(layout.DBDir)
+	pkgs, err := store.ListInstalled()
+	if err != nil {
+		return ""
+	}
+	cleanBase := filepath.Base(target)
+	wantDesktop := "/usr/share/applications/" + strings.TrimSuffix(cleanBase, ".desktop") + ".desktop"
+	for pkgName := range pkgs {
+		files, err := store.ReadFilesList(pkgName)
+		if err != nil {
+			continue
+		}
+		for _, f := range files {
+			if f == wantDesktop || f == target ||
+				((strings.HasPrefix(f, "/usr/bin/") || strings.HasPrefix(f, "/usr/local/bin/") || strings.HasPrefix(f, "/bin/")) && filepath.Base(f) == cleanBase) {
+				return pkgName
+			}
+		}
+	}
+	return ""
+}
+
 func buildDoctorCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
@@ -1662,6 +1845,11 @@ func buildDoctorCmd() *cobra.Command {
 			}
 			fmt.Fprintf(out, "UserNS            : %v (%s)\n", caps.UserNS, caps.UserNSNote)
 			fmt.Fprintf(out, "Kernel OverlayFS  : %v (%s)\n", caps.KernelOverlayFS, caps.OverlayNote)
+			if compShell, compPath, ok := installedCompletionStatus(); ok {
+				fmt.Fprintf(out, "Shell completion  : %s (%s)\n", compShell, compPath)
+			} else {
+				fmt.Fprintf(out, "Shell completion  : not installed (%s; run 'apt-local completion install')\n", compShell)
+			}
 
 			inPath := false
 			for _, p := range filepath.SplitList(os.Getenv("PATH")) {
