@@ -11,6 +11,18 @@
 #
 # 示例：
 
+# Albert 及 Qt6 / Python / 压缩 / 计算器增量依赖
+libarchive13t64|libarchive13
+libpython3.12t64|libpython3.12
+libqalculate22t64|libqalculate22
+libqcoro6core0t64|libqcoro6core0
+libqcoro6network0t64|libqcoro6network0
+libqt6concurrent6t64|libqt6concurrent6
+libqt6keychain1
+libqt6statemachine6
+libqt6sql6-sqlite
+python3-pip
+python3-venv
 
 # [expose_shims]
 # python3

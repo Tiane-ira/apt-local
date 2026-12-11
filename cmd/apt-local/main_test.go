@@ -473,10 +473,16 @@ func TestCLIRuntimeImportAndAutoRoute(t *testing.T) {
 	}))
 	defer rtSrv.Close()
 
+	emptyDelta := filepath.Join(base, "empty-delta.list")
+	if err := os.WriteFile(emptyDelta, []byte("# empty\n"), 0o644); err != nil {
+		t.Fatalf("write empty delta config: %v", err)
+	}
+
 	rtArchive := filepath.Join(base, "glibc-noble.runtime.tar.zst")
 	if out, err := runCLI(
 		"runtime", "pack", "dash",
 		"--distro", "noble",
+		"--delta-config", emptyDelta,
 		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", rtSrv.URL),
 		"--allow-unsigned",
 		"-o", rtArchive,
@@ -691,10 +697,16 @@ func TestCLIRuntimeDeltaPackImportAndSelectiveExpose(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	emptyDelta := filepath.Join(base, "empty-delta.list")
+	if err := os.WriteFile(emptyDelta, []byte("# empty\n"), 0o644); err != nil {
+		t.Fatalf("write empty delta config: %v", err)
+	}
+
 	baseRT := filepath.Join(base, "glibc-noble.runtime.tar.zst")
 	if out, err := runCLI(
 		"runtime", "pack", "dash", "libssl3t64",
 		"--distro", "noble",
+		"--delta-config", emptyDelta,
 		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
 		"--allow-unsigned",
 		"-o", baseRT,
@@ -711,6 +723,7 @@ func TestCLIRuntimeDeltaPackImportAndSelectiveExpose(t *testing.T) {
 	packOut, err := runCLI(
 		"runtime", "pack",
 		"--against", baseRT,
+		"--delta-config", emptyDelta,
 		"--expose-shim", "pytool",
 		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
 		"--allow-unsigned",
@@ -780,6 +793,7 @@ func TestCLIRuntimeDeltaPackImportAndSelectiveExpose(t *testing.T) {
 	_, err = runCLI(
 		"runtime", "pack",
 		"--against", baseRT,
+		"--delta-config", emptyDelta,
 		"--source", fmt.Sprintf("deb [trusted=yes] %s noble main", srv.URL),
 		"--allow-unsigned",
 		"-o", filepath.Join(base, "bad.runtime-delta.tar.zst"),

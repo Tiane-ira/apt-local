@@ -56,7 +56,7 @@ func (p *PrefixBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	}
 	if spec.GUIPassthrough {
 		extraEnv = append(extraEnv, GUIEnvVars()...)
-		extraEnv = appendFontconfigEnv(spec.Layout, extraEnv, "", true)
+		extraEnv = appendFontconfigEnv(spec.Layout, extraEnv, "", true, nil)
 		extraEnv = appendIMEnv(spec.Layout, extraEnv)
 	}
 	extraEnv = append(extraEnv, spec.EnvVars...)

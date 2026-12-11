@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -46,8 +47,9 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 
 	extraEnv := append([]string(nil), spec.EnvVars...)
 	if spec.GUIPassthrough {
+		spec.HostFontMounts = CollectHostFontMounts(spec.Layout.Config.Mode)
 		extraEnv = append(GUIEnvVars(), extraEnv...)
-		extraEnv = appendFontconfigEnv(spec.Layout, extraEnv, "/run", false)
+		extraEnv = appendFontconfigEnv(spec.Layout, extraEnv, "/run", false, spec.HostFontMounts)
 		extraEnv = appendIMEnv(spec.Layout, extraEnv)
 	}
 	extraEnv = appendLocaleEnv(spec.Layout, extraEnv)
@@ -60,6 +62,12 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 				defer os.RemoveAll(ovlDir)
 			}
 		}
+	}
+
+	hostUID := os.Getuid()
+	hostGID := os.Getgid()
+	if spec.Layout.Config.Mode == config.ModeIsolated && !spec.FakeRoot {
+		spec.HostPasswdLine, spec.HostGroupLine = resolveHostIdentityLines(hostUID, hostGID)
 	}
 
 	payload, err := json.Marshal(spec)
@@ -84,8 +92,6 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	cmd.Env = append(BuildChildEnv(spec.Layout, extraEnv), internalSpecEnv+"="+string(payload))
 	Debugf("userns (%s) exec cmd=%q args=%v env=%s mode=%s fake_root=%v", u.Name(), spec.Command, spec.Args, spec.Layout.Config.Name, spec.Layout.Config.Mode, spec.FakeRoot)
 
-	hostUID := os.Getuid()
-	hostGID := os.Getgid()
 	containerUID := hostUID
 	containerGID := hostGID
 	if spec.FakeRoot {
@@ -525,6 +531,10 @@ func mountRuntimeDirs(stage string, spec ExecSpec) error {
 	if spec.Layout.Config.Mode == config.ModeIsolated {
 		bindFileIfPresent("/etc/resolv.conf", filepath.Join(stage, "etc", "resolv.conf"))
 		bindFileIfPresent("/etc/hosts", filepath.Join(stage, "etc", "hosts"))
+		if !spec.FakeRoot {
+			mountIsolatedIdentityFile(stage, spec.Layout.WorkDir, "passwd", os.Getuid(), 7, spec.HostPasswdLine)
+			mountIsolatedIdentityFile(stage, spec.Layout.WorkDir, "group", os.Getgid(), 4, spec.HostGroupLine)
+		}
 	}
 
 	if spec.GUIPassthrough {
@@ -548,7 +558,11 @@ func mountRuntimeDirs(stage string, spec ExecSpec) error {
 				}
 			}
 		}
-		for _, fm := range CollectHostFontMounts(spec.Layout.Config.Mode) {
+		fontMounts := spec.HostFontMounts
+		if len(fontMounts) == 0 {
+			fontMounts = CollectHostFontMounts(spec.Layout.Config.Mode)
+		}
+		for _, fm := range fontMounts {
 			bindDirReadOnlyIfPresent(fm.HostPath, filepath.Join(stage, strings.TrimPrefix(fm.GuestPath, "/")))
 		}
 		bindDirReadOnlyIfPresent("/mnt/c/Windows/Fonts", filepath.Join(stage, "mnt", "c", "Windows", "Fonts"))
@@ -650,6 +664,56 @@ func bindFileIfPresent(src, dst string) {
 		_ = f.Close()
 	}
 	_ = syscall.Mount(src, dst, "", syscall.MS_BIND, "")
+}
+
+func bindFileReadOnlyIfPresent(src, dst string) {
+	bindFileIfPresent(src, dst)
+	_ = syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY, "")
+}
+
+func mountIsolatedIdentityFile(stage, workDir, filename string, id, minFields int, hostLine string) {
+	if hostLine == "" || workDir == "" {
+		return
+	}
+	guestPath := filepath.Join(stage, "etc", filename)
+	guestData, err := os.ReadFile(guestPath)
+	if err != nil && !os.IsNotExist(err) {
+		return
+	}
+	merged, changed := mergeIdentityFile(guestData, id, minFields, hostLine)
+	if !changed {
+		return
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return
+	}
+	cachePath := filepath.Join(workDir, "isolated-"+filename)
+	if existing, err := os.ReadFile(cachePath); err != nil || !bytes.Equal(existing, merged) {
+		tmpFile, err := os.CreateTemp(workDir, "isolated-"+filename+"-*")
+		if err != nil {
+			return
+		}
+		tmpPath := tmpFile.Name()
+		if err := tmpFile.Chmod(0o644); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return
+		}
+		if _, err := tmpFile.Write(merged); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return
+		}
+		if err := tmpFile.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return
+		}
+		if err := os.Rename(tmpPath, cachePath); err != nil {
+			_ = os.Remove(tmpPath)
+			return
+		}
+	}
+	bindFileReadOnlyIfPresent(cachePath, guestPath)
 }
 
 func switchRoot(stage string) error {

@@ -40,7 +40,7 @@ func configureCompletions(rootCmd *cobra.Command) {
 
 	if installCmd := findSubcommand(rootCmd, "install"); installCmd != nil {
 		installCmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-			return []string{"deb"}, cobra.ShellCompDirectiveFilterFileExt
+			return []string{"deb", "AppImage", "appimage"}, cobra.ShellCompDirectiveFilterFileExt
 		}
 	}
 

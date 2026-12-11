@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/apt-local/apt-local/internal/appimage"
 	"github.com/apt-local/apt-local/internal/bundle"
 	"github.com/apt-local/apt-local/internal/config"
 	"github.com/apt-local/apt-local/internal/db"
@@ -117,11 +118,28 @@ type installOpts struct {
 
 func buildInstallCmd() *cobra.Command {
 	var useRuntime, forceABI, skipScripts, autoIsolate, noAutoIsolate bool
+	var appNameOverride string
 	cmd := &cobra.Command{
-		Use:   "install <deb-files...>",
-		Short: "Install local .deb packages into the local environment (auto-routing to shared runtime if host GLIBC is older)",
+		Use:   "install <deb-or-appimage-files...>",
+		Short: "Install local .deb or .AppImage packages (auto-routing to shared runtime if host GLIBC is older)",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var debPaths, appImagePaths []string
+			for _, p := range args {
+				isAppImage, err := appimage.DetectFileKind(p)
+				if err != nil {
+					return err
+				}
+				if isAppImage {
+					appImagePaths = append(appImagePaths, p)
+				} else {
+					debPaths = append(debPaths, p)
+				}
+			}
+			if appNameOverride != "" && len(appImagePaths) != 1 {
+				return fmt.Errorf("--name can only be used when installing a single AppImage")
+			}
+
 			mgr, layout, err := resolveEnvLayout(useRuntime)
 			if err != nil {
 				return err
@@ -130,12 +148,23 @@ func buildInstallCmd() *cobra.Command {
 			if cmd.Flags().Changed("auto-isolate") {
 				useAutoIsolate = !useRuntime && autoIsolate && !noAutoIsolate
 			}
-			return installLocalDebs(cmd, mgr, layout, args, nil, installOpts{
+			opts := installOpts{
 				ExplicitRuntime: useRuntime,
 				AutoIsolate:     useAutoIsolate,
 				ForceABI:        forceABI,
 				SkipScripts:     skipScripts,
-			})
+			}
+			if len(debPaths) > 0 {
+				if err := installLocalDebs(cmd, mgr, layout, debPaths, nil, opts); err != nil {
+					return err
+				}
+			}
+			if len(appImagePaths) > 0 {
+				if err := installLocalAppImages(cmd, mgr, layout, appImagePaths, appNameOverride, opts); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	}
 	cmd.Flags().BoolVarP(&useRuntime, "runtime", "r", false, "install directly into the shared high-version runtime environment")
@@ -143,6 +172,7 @@ func buildInstallCmd() *cobra.Command {
 	cmd.Flags().BoolVarP(&skipScripts, "skip-scripts", "s", false, "skip dpkg preinst/postinst maintainer scripts")
 	cmd.Flags().BoolVarP(&autoIsolate, "auto-isolate", "i", true, "automatically route packages requiring newer GLIBC to the shared runtime")
 	cmd.Flags().BoolVarP(&noAutoIsolate, "no-auto-isolate", "I", false, "disable automatic routing to shared runtime on GLIBC mismatch")
+	cmd.Flags().StringVar(&appNameOverride, "name", "", "override package and command name when installing a single AppImage")
 	return cmd
 }
 
@@ -795,6 +825,201 @@ func debVersionToGlibcTag(ver string) string {
 	return "GLIBC_" + ver
 }
 
+func installLocalAppImages(cmd *cobra.Command, mgr *config.Manager, defaultLayout config.EnvLayout, appImagePaths []string, nameOverride string, opts installOpts) error {
+	stagingParent := filepath.Join(mgr.Paths.DataDir, ".staging")
+	selfExe, _ := os.Executable()
+
+	var totalShims []string
+	var totalDesktops []string
+
+	for _, imgPath := range appImagePaths {
+		shims, desktops, err := installSingleAppImage(cmd, mgr, defaultLayout, stagingParent, selfExe, imgPath, nameOverride, opts)
+		if err != nil {
+			return err
+		}
+		totalShims = append(totalShims, shims...)
+		totalDesktops = append(totalDesktops, desktops...)
+	}
+
+	if len(totalShims) > 0 {
+		fmt.Fprintf(cmd.OutOrStdout(), "Exposed shims in %s: %s\n", mgr.Paths.BinDir(), strings.Join(totalShims, ", "))
+	}
+	if len(totalDesktops) > 0 {
+		fmt.Fprintf(cmd.OutOrStdout(), "Exported desktop entries: %s\n", strings.Join(totalDesktops, ", "))
+	}
+	return nil
+}
+
+func installSingleAppImage(cmd *cobra.Command, mgr *config.Manager, defaultLayout config.EnvLayout, stagingParent, selfExe, imgPath, nameOverride string, opts installOpts) ([]string, []string, error) {
+	aptruntime.Debugf("appimage: extracting %s to staging under %s", imgPath, stagingParent)
+	staged, err := appimage.ExtractToStaging(imgPath, stagingParent, nameOverride)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer os.RemoveAll(staged.StageDir)
+
+	aptruntime.Debugf("appimage: pkg=%s ver=%s max_glibc=%s bundled_glibc=%s desktop=%v",
+		staged.PackageName, staged.Version, staged.MaxGlibc, staged.BundledGlibc, staged.HasDesktop)
+
+	targetLayout := defaultLayout
+	if targetLayout.Config.Mode == config.ModeHostAware && !opts.ForceABI && !opts.ExplicitRuntime && staged.MaxGlibc != "" {
+		_, hostGlibc, _ := inspectHostGlibc()
+		if hostGlibc != "" && deb.CompareGlibcTags(staged.MaxGlibc, hostGlibc) > 0 {
+			if !opts.AutoIsolate {
+				return nil, nil, fmt.Errorf("AppImage %s requires %s, which is newer than host %s (auto-isolate disabled)",
+					imgPath, staged.MaxGlibc, hostGlibc)
+			}
+			rtLayout, provided, found, fErr := mgr.FindCompatibleRuntime(staged.MaxGlibc)
+			if fErr != nil || !found {
+				return nil, nil, formatMissingRuntimeError(staged.MaxGlibc, hostGlibc)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Host GLIBC (%s) is older than required %s; routing AppImage install to shared runtime %q (provides %s).\n",
+				hostGlibc, staged.MaxGlibc, rtLayout.Config.Name, provided)
+			targetLayout = rtLayout
+		}
+	}
+
+	store := db.NewStore(targetLayout.DBDir)
+	allPkgs, err := store.ListAll()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	oldPkg, isUpgrade := allPkgs[staged.PackageName]
+	var oldFiles []string
+	if isUpgrade {
+		if !appimage.IsAppImageMeta(oldPkg.Meta) {
+			return nil, nil, fmt.Errorf("package %q is already installed as a .deb in %q; remove it first or pass --name <alt-name>",
+				staged.PackageName, targetLayout.Config.Name)
+		}
+		oldFiles, _ = store.ReadFilesList(staged.PackageName)
+		if oldPkg.Meta.Version == staged.Version {
+			fmt.Fprintf(cmd.OutOrStdout(), "Reinstalling AppImage %s (%s) in %s...\n",
+				staged.PackageName, staged.Version, targetLayout.Config.Name)
+		} else {
+			fmt.Fprintf(cmd.OutOrStdout(), "Upgrading AppImage %s (%s -> %s) in %s...\n",
+				staged.PackageName, oldPkg.Meta.Version, staged.Version, targetLayout.Config.Name)
+		}
+	} else {
+		fmt.Fprintf(cmd.OutOrStdout(), "Installing AppImage %s (%s) into %s...\n",
+			staged.PackageName, staged.Version, targetLayout.Config.Name)
+	}
+
+	if targetLayout.Config.Name == config.RuntimeEnvName {
+		if defLayout, dErr := mgr.EnsureLocal(); dErr == nil {
+			if defInstalled, lErr := db.NewStore(defLayout.DBDir).ListInstalled(); lErr == nil {
+				if _, alsoInDefault := defInstalled[staged.PackageName]; alsoInDefault {
+					fmt.Fprintf(cmd.OutOrStdout(), "Note: %q also exists in environment %q; PATH shim will route to %q.\n",
+						staged.PackageName, defLayout.Config.Name, targetLayout.Config.Name)
+				}
+			}
+		}
+	}
+
+	appDirGuest := appimage.AppImagesRootRel + "/" + staged.PackageName
+	appImagesParentHost := filepath.Join(targetLayout.RootFS, filepath.FromSlash(strings.TrimPrefix(appimage.AppImagesRootRel, "/")))
+	if err := os.MkdirAll(appImagesParentHost, 0o755); err != nil {
+		return nil, nil, fmt.Errorf("create appimages dir %s: %w", appImagesParentHost, err)
+	}
+	appDirHost := filepath.Join(appImagesParentHost, staged.PackageName)
+
+	var backupDir string
+	if _, statErr := os.Lstat(appDirHost); statErr == nil {
+		backupDir = fmt.Sprintf("%s.bak-%d", appDirHost, time.Now().UnixNano())
+		if err := os.Rename(appDirHost, backupDir); err != nil {
+			return nil, nil, fmt.Errorf("backup existing AppDir %s: %w", appDirHost, err)
+		}
+	}
+	if err := os.Rename(staged.StageDir, appDirHost); err != nil {
+		if backupDir != "" {
+			_ = os.Rename(backupDir, appDirHost)
+		}
+		return nil, nil, fmt.Errorf("move AppDir into %s: %w", appDirHost, err)
+	}
+
+	restoreOnErr := true
+	defer func() {
+		if restoreOnErr && backupDir != "" {
+			_ = os.RemoveAll(appDirHost)
+			_ = os.Rename(backupDir, appDirHost)
+		}
+	}()
+
+	// Write /usr/bin/<cmd> wrapper script.
+	usrBinRel := "/usr/bin/" + staged.CommandName
+	usrBinHost := filepath.Join(targetLayout.RootFS, "usr", "bin", staged.CommandName)
+	if err := os.MkdirAll(filepath.Dir(usrBinHost), 0o755); err != nil {
+		return nil, nil, fmt.Errorf("create bin dir: %w", err)
+	}
+	if err := os.WriteFile(usrBinHost, appimage.BuildWrapperScript(staged.PackageName), 0o755); err != nil {
+		return nil, nil, fmt.Errorf("write wrapper %s: %w", usrBinHost, err)
+	}
+
+	extraPaths := []string{"/opt", appimage.AppImagesRootRel, "/usr", "/usr/bin", usrBinRel}
+	if staged.HasDesktop {
+		deskPaths, err := appimage.InstallDesktopAndIcons(targetLayout.RootFS, appDirHost, staged.PackageName, staged.CommandName, staged.DesktopMeta)
+		if err != nil {
+			return nil, nil, err
+		}
+		extraPaths = append(extraPaths, deskPaths...)
+	}
+
+	trackedFiles, err := appimage.CollectTrackedPaths(targetLayout.RootFS, appDirGuest, extraPaths)
+	if err != nil {
+		return nil, nil, fmt.Errorf("collect tracked files: %w", err)
+	}
+
+	if isUpgrade {
+		desktop.RemovePackageExports(targetLayout.InfoDir, staged.PackageName)
+		stale := diffStaleFiles(oldFiles, trackedFiles)
+		var staleOutsideAppDir []string
+		for _, f := range stale {
+			if !strings.HasPrefix(f, appDirGuest+"/") && f != appDirGuest {
+				staleOutsideAppDir = append(staleOutsideAppDir, f)
+			}
+		}
+		shim.RemovePackageShims(mgr.Paths.BinDir(), staleOutsideAppDir)
+		_ = shim.RemoveBindingsForFiles(mgr.Paths.ShimsMapFile(), targetLayout.Config.Name, staleOutsideAppDir)
+		removeTrackedFiles(targetLayout.RootFS, staleOutsideAppDir, nil)
+	}
+
+	ctrl, err := appimage.BuildControlArchive(staged)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build AppImage control metadata: %w", err)
+	}
+	if err := store.RecordInstall(ctrl, trackedFiles); err != nil {
+		return nil, nil, fmt.Errorf("record AppImage install %s: %w", staged.PackageName, err)
+	}
+	_ = store.SetAutoInstalled(staged.PackageName, false)
+
+	restoreOnErr = false
+	if backupDir != "" {
+		_ = os.RemoveAll(backupDir)
+	}
+
+	var createdShims []string
+	var exportedApps []string
+	if selfExe != "" {
+		shims, err := shim.SyncPackageShims(mgr.Paths.BinDir(), targetLayout.RootFS, selfExe, trackedFiles)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(shims) > 0 {
+			_ = shim.SetBindings(mgr.Paths.ShimsMapFile(), targetLayout.Config.Name, shims)
+		}
+		createdShims = shims
+
+		if staged.HasDesktop {
+			exported, err := desktop.ExportFromFiles(targetLayout, selfExe, staged.PackageName, trackedFiles)
+			if err != nil {
+				return nil, nil, err
+			}
+			exportedApps = exported
+		}
+	}
+	return createdShims, exportedApps, nil
+}
+
 func formatMissingRuntimeError(neededGlibc, hostGlibc string) error {
 	return fmt.Errorf(
 		"package(s) require %s, which is newer than host %s, and no compatible shared runtime is installed.\n"+
@@ -966,6 +1191,16 @@ func uninstallPackages(cmd *cobra.Command, useRuntime bool, pkgNames []string, p
 	for _, pkgName := range pkgNames {
 		pkgEntry, ok := allPkgs[pkgName]
 		if !ok {
+			if !useRuntime {
+				if rtLayout, rtErr := mgr.GetRuntime(); rtErr == nil {
+					if rtPkgs, lErr := db.NewStore(rtLayout.DBDir).ListAll(); lErr == nil {
+						if _, inRT := rtPkgs[pkgName]; inRT {
+							return fmt.Errorf("package %q is not installed in environment %q (found in shared runtime %q; pass -r/--runtime)",
+								pkgName, layout.Config.Name, rtLayout.Config.Name)
+						}
+					}
+				}
+			}
 			return fmt.Errorf("package %q is not installed in environment %q", pkgName, layout.Config.Name)
 		}
 		wasInstalled := strings.Contains(pkgEntry.Meta.Status, "installed") || strings.Contains(pkgEntry.Meta.Status, "unpacked") || strings.Contains(pkgEntry.Meta.Status, "half-configured")
@@ -994,6 +1229,14 @@ func uninstallPackages(cmd *cobra.Command, useRuntime bool, pkgNames []string, p
 		shim.RemovePackageShims(mgr.Paths.BinDir(), files)
 		_ = shim.RemoveBindingsForFiles(mgr.Paths.ShimsMapFile(), layout.Config.Name, files)
 		removeTrackedFiles(layout.RootFS, files, preserveSet)
+		if appimage.IsAppImageMeta(pkgEntry.Meta) {
+			if appDir := pkgEntry.Meta.Raw.Get(appimage.ControlFieldAppDir); strings.HasPrefix(appDir, appimage.AppImagesRootRel+"/") {
+				appDirHost := filepath.Join(layout.RootFS, filepath.FromSlash(strings.TrimPrefix(appDir, "/")))
+				_ = os.RemoveAll(appDirHost)
+				_ = os.Remove(filepath.Dir(appDirHost))
+				_ = os.Remove(filepath.Dir(filepath.Dir(appDirHost)))
+			}
+		}
 		if purge {
 			removeTrackedFiles(layout.RootFS, conffiles, nil)
 			if backend != nil {
@@ -1083,6 +1326,18 @@ func buildInfoCmd() *cobra.Command {
 			fmt.Fprintf(out, "Architecture : %s\n", pkg.Meta.Architecture)
 			fmt.Fprintf(out, "Status       : %s\n", pkg.Meta.Status)
 			fmt.Fprintf(out, "Auto-Install : %v\n", autoSet[args[0]])
+			if appimage.IsAppImageMeta(pkg.Meta) {
+				fmt.Fprintf(out, "Format       : %s\n", appimage.FormatAppImage)
+				if appDir := pkg.Meta.Raw.Get(appimage.ControlFieldAppDir); appDir != "" {
+					fmt.Fprintf(out, "AppDir       : %s\n", appDir)
+				}
+				if cmdName := pkg.Meta.Raw.Get(appimage.ControlFieldCommand); cmdName != "" {
+					fmt.Fprintf(out, "Command      : %s\n", cmdName)
+				}
+				if srcFile := pkg.Meta.Raw.Get(appimage.ControlFieldSourceFile); srcFile != "" {
+					fmt.Fprintf(out, "Source File  : %s\n", srcFile)
+				}
+			}
 			if dep := pkg.Meta.Raw.Get("Depends"); dep != "" {
 				fmt.Fprintf(out, "Depends      : %s\n", dep)
 			}
@@ -1164,7 +1419,11 @@ func buildListCmd() *cobra.Command {
 			fmt.Fprintln(w, "PACKAGE\tVERSION\tARCH\tSOURCE")
 			for _, n := range names {
 				p := pkgs[n]
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Meta.Package, p.Meta.Version, p.Meta.Architecture, p.Source)
+				src := p.Source
+				if src == "user" && appimage.IsAppImageMeta(p.Meta) {
+					src = appimage.FormatAppImage
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Meta.Package, p.Meta.Version, p.Meta.Architecture, src)
 			}
 			return w.Flush()
 		},

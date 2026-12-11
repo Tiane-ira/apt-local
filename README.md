@@ -47,6 +47,11 @@ source ~/.local/share/bash-completion/completions/apt-local
 # 安装单个或多个本地 .deb（自动按拓扑顺序解包，复用宿主机兼容基础库，执行 preinst/postinst）
 apt-local install ./libfoo1_1.0-1_amd64.deb ./myapp_1.0-1_amd64.deb
 
+# 安装本地 Type 2 AppImage（自动解包 SquashFS 至 /opt/apt-local-appimages/，无需 libfuse2）
+# 会自动扫描内部 ELF 的 GLIBC 需求并在需要时分流到共享 runtime，同时导出 .desktop、图标与 PATH 垫片
+apt-local install ./MyApp-1.0.0-x86_64.AppImage
+apt-local install --name myapp ./MyApp-1.0.0-x86_64.AppImage
+
 # 查看已安装的用户态包（加 --all 可同时看到复用的宿主机包；加 --runtime 查看高版本 runtime 环境）
 apt-local list
 apt-local list --all

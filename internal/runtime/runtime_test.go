@@ -101,6 +101,18 @@ func TestAdjustGUIArgsWithLayoutDetectsElectronAndDesktop(t *testing.T) {
 		t.Fatalf("expected --no-sandbox for shell wrapper around Electron app, got %v", gotWrap)
 	}
 
+	// AppImage wrapper pointing to /opt/apt-local-appimages/<pkg>/AppRun with nested Chromium markers.
+	appImgDir := filepath.Join(layout.RootFS, "opt", "apt-local-appimages", "my-browser")
+	nestedBinDir := filepath.Join(appImgDir, "usr", "lib", "my-browser")
+	_ = os.MkdirAll(nestedBinDir, 0o755)
+	_ = os.WriteFile(filepath.Join(appImgDir, "AppRun"), []byte("#!/bin/sh\nexec \"$HERE/usr/lib/my-browser/browser\" \"$@\"\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(nestedBinDir, "icudtl.dat"), []byte("icu"), 0o644)
+	_ = os.WriteFile(filepath.Join(binDir, "my-browser"), []byte("#!/bin/sh\nif [ -e \"/opt/apt-local-appimages/my-browser/AppRun\" ]; then APPDIR=\"/opt/apt-local-appimages/my-browser\"; fi\nexec \"$APPDIR/AppRun\" \"$@\"\n"), 0o755)
+	gotAppImage := AdjustGUIArgsWithLayout(layout, "my-browser", []string{"--incognito"}, "userns+overlayfs")
+	if len(gotAppImage) != 2 || gotAppImage[0] != "--no-sandbox" || gotAppImage[1] != "--incognito" {
+		t.Fatalf("expected --no-sandbox for nested AppImage Chromium app, got %v", gotAppImage)
+	}
+
 	gotCLI := AdjustGUIArgsWithLayout(layout, "plain-cli", []string{"--version"}, "userns+overlayfs")
 	if len(gotCLI) != 1 || gotCLI[0] != "--version" {
 		t.Fatalf("expected plain CLI untouched, got %v", gotCLI)
@@ -377,5 +389,63 @@ func TestResolveGuestLocaleEnvAndIsolatedIMCache(t *testing.T) {
 	isoMods := readAvailableGTK3IMModules(isolated)
 	if isoMods["fcitx"] || !isoMods["xim"] {
 		t.Fatalf("expected isolated runtime to ignore host GTK_IM_MODULE_FILE, got %v", isoMods)
+	}
+}
+
+func TestNestedFontMountsAndAppendFontconfigEnv(t *testing.T) {
+	isDir := func(p string) bool {
+		return p == "/usr/share/fonts" || p == "/usr/local/share/fonts"
+	}
+	hasNested := func(p string) bool {
+		return p == "/run/apt-local-fonts/host" || p == "/run/apt-local-fonts/host-local"
+	}
+
+	// Nested host-aware launch (e.g. default app launched from isolated runtime) preserves /run/apt-local-fonts/*.
+	nestedHostAware := collectHostFontMountsWithProbe(config.ModeHostAware, isDir, hasNested)
+	if len(nestedHostAware) != 2 ||
+		nestedHostAware[0].HostPath != "/run/apt-local-fonts/host" || nestedHostAware[0].GuestPath != "/run/apt-local-fonts/host" ||
+		nestedHostAware[1].HostPath != "/run/apt-local-fonts/host-local" || nestedHostAware[1].GuestPath != "/run/apt-local-fonts/host-local" {
+		t.Fatalf("unexpected nested host-aware mounts: %+v", nestedHostAware)
+	}
+
+	// Nested isolated launch reuses /run/apt-local-fonts/* rather than overwriting with guest /usr/share/fonts.
+	nestedIso := collectHostFontMountsWithProbe(config.ModeIsolated, isDir, hasNested)
+	if len(nestedIso) != 2 ||
+		nestedIso[0].HostPath != "/run/apt-local-fonts/host" ||
+		nestedIso[1].HostPath != "/run/apt-local-fonts/host-local" {
+		t.Fatalf("unexpected nested isolated mounts: %+v", nestedIso)
+	}
+
+	tmp := t.TempDir()
+	runDir := filepath.Join(tmp, "run")
+	layout := config.EnvLayout{
+		Config: config.EnvConfig{Name: "default", Mode: config.ModeHostAware},
+		RunDir: runDir,
+	}
+
+	// Inherited managed FONTCONFIG_FILE=/run/apt-local-fonts.conf must still regenerate <runDir>/apt-local-fonts.conf.
+	t.Setenv("FONTCONFIG_FILE", managedFontconfigGuestPath)
+	gotManaged := appendFontconfigEnv(layout, nil, "/run", false, nestedHostAware)
+	if len(gotManaged) != 1 || gotManaged[0] != "FONTCONFIG_FILE=/run/apt-local-fonts.conf" {
+		t.Fatalf("appendFontconfigEnv(managed) = %v", gotManaged)
+	}
+	confBytes, err := os.ReadFile(filepath.Join(runDir, "apt-local-fonts.conf"))
+	if err != nil {
+		t.Fatalf("expected regenerated apt-local-fonts.conf: %v", err)
+	}
+	if !strings.Contains(string(confBytes), "<dir>/run/apt-local-fonts/host</dir>") {
+		t.Fatalf("expected host font dir in regenerated conf:\n%s", string(confBytes))
+	}
+
+	// Inherited managed FONTCONFIG_FILE with empty mounts resets to /etc/fonts/fonts.conf instead of dangling.
+	gotEmpty := appendFontconfigEnv(layout, nil, "/run", false, []HostFontMount{})
+	if len(gotEmpty) != 1 || gotEmpty[0] != "FONTCONFIG_FILE=/etc/fonts/fonts.conf" {
+		t.Fatalf("appendFontconfigEnv(managed, empty) = %v", gotEmpty)
+	}
+
+	// Custom user FONTCONFIG_FILE must remain untouched.
+	t.Setenv("FONTCONFIG_FILE", "/custom/fonts.conf")
+	if gotCustom := appendFontconfigEnv(layout, nil, "/run", false, nestedHostAware); len(gotCustom) != 0 {
+		t.Fatalf("expected custom FONTCONFIG_FILE untouched, got %v", gotCustom)
 	}
 }

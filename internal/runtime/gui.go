@@ -105,7 +105,7 @@ func isRootFakedBackend(backendName string) bool {
 func isKnownChromiumBasename(command string) bool {
 	base := strings.ToLower(filepath.Base(command))
 	chromiumLike := []string{
-		"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome",
+		"chromium", "chromium-browser", "ungoogled-chromium", "google-chrome", "google-chrome-stable", "chrome",
 		"code", "code-insiders", "codium", "electron", "microsoft-edge", "microsoft-edge-stable",
 		"brave-browser", "utools", "obsidian", "qq", "linuxqq", "wechat", "feishu",
 		"discord", "slack", "postman", "dingtalk",
@@ -159,11 +159,85 @@ func IsChromiumOrElectronCommand(layout config.EnvLayout, command string) bool {
 	}
 	if wrapped := extractWrappedAbsExec(resolved); wrapped != "" {
 		wrappedHost := resolveVirtualPathForInspect(layout, wrapped)
-		if wrappedHost != "" && dirHasChromiumMarkers(filepath.Dir(wrappedHost)) {
+		if wrappedHost != "" {
+			if dirHasChromiumMarkers(filepath.Dir(wrappedHost)) {
+				return true
+			}
+			if filepath.Base(wrappedHost) == "AppRun" && appDirHasChromiumMarkers(filepath.Dir(wrappedHost)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func appDirHasChromiumMarkers(appDir string) bool {
+	// Follow AppRun one hop if it is a shell wrapper referencing a relative binary inside appDir.
+	appRun := filepath.Join(appDir, "AppRun")
+	if info, err := os.Stat(appRun); err == nil && !info.IsDir() {
+		if inner := extractRelativeOrHereExec(appRun, appDir); inner != "" {
+			if dirHasChromiumMarkers(filepath.Dir(inner)) {
+				return true
+			}
+		}
+	}
+	return dirTreeHasChromiumMarkers(appDir, 0, 3)
+}
+
+func dirTreeHasChromiumMarkers(dir string, depth, maxDepth int) bool {
+	if dirHasChromiumMarkers(dir) {
+		return true
+	}
+	if depth >= maxDepth {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == "locales" || name == "resources" || name == "node_modules" {
+			continue
+		}
+		if dirTreeHasChromiumMarkers(filepath.Join(dir, name), depth+1, maxDepth) {
 			return true
 		}
 	}
 	return false
+}
+
+func extractRelativeOrHereExec(scriptPath, appDir string) string {
+	info, err := os.Stat(scriptPath)
+	if err != nil || info.IsDir() || info.Size() > 8192 {
+		return ""
+	}
+	data, err := os.ReadFile(scriptPath)
+	if err != nil || !bytes.HasPrefix(data, []byte("#!")) {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		for _, tok := range strings.Fields(line) {
+			clean := strings.Trim(tok, `"'`)
+			for _, prefix := range []string{"$HERE/", "${HERE}/", "$APPDIR/", "${APPDIR}/"} {
+				if strings.HasPrefix(clean, prefix) {
+					rel := strings.TrimPrefix(clean, prefix)
+					cand := filepath.Join(appDir, filepath.FromSlash(rel))
+					if _, err := os.Stat(cand); err == nil {
+						return cand
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // ShouldAutoEnableGUI reports whether launching command should automatically enable GUI passthrough.
@@ -328,32 +402,70 @@ func extractWrappedAbsExec(scriptPath string) string {
 	return ""
 }
 
+const managedFontconfigGuestPath = "/run/apt-local-fonts.conf"
+
+func isManagedFontconfigPath(p string) bool {
+	return filepath.ToSlash(strings.TrimSpace(p)) == managedFontconfigGuestPath
+}
+
+func isExistingDir(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
+func dirHasEntries(p string) bool {
+	entries, err := os.ReadDir(p)
+	return err == nil && len(entries) > 0
+}
+
 // CollectHostFontMounts returns host font directories that should be mounted into the environment
 // so isolated runtimes and WSL2 sessions can render CJK/system fonts cleanly.
 func CollectHostFontMounts(mode string) []HostFontMount {
-	return collectHostFontMountsWithStat(mode, func(p string) bool {
-		info, err := os.Stat(p)
-		return err == nil && info.IsDir()
-	})
+	return collectHostFontMountsWithProbe(mode, isExistingDir, dirHasEntries)
 }
 
 func collectHostFontMountsWithStat(mode string, isDir func(string) bool) []HostFontMount {
+	return collectHostFontMountsWithProbe(mode, isDir, func(string) bool { return false })
+}
+
+func collectHostFontMountsWithProbe(mode string, isDir, hasEntries func(string) bool) []HostFontMount {
 	var mounts []HostFontMount
-	if mode == config.ModeIsolated {
-		if isDir("/usr/share/fonts") {
+	nestedHostFonts := hasEntries("/run/apt-local-fonts/host")
+	nestedHostLocalFonts := hasEntries("/run/apt-local-fonts/host-local")
+	nestedWindowsFonts := hasEntries("/run/apt-local-fonts/windows")
+
+	if mode == config.ModeIsolated || nestedHostFonts || nestedHostLocalFonts {
+		if nestedHostFonts {
+			mounts = append(mounts, HostFontMount{
+				HostPath:  "/run/apt-local-fonts/host",
+				GuestPath: "/run/apt-local-fonts/host",
+			})
+		} else if mode == config.ModeIsolated && isDir("/usr/share/fonts") {
 			mounts = append(mounts, HostFontMount{
 				HostPath:  "/usr/share/fonts",
 				GuestPath: "/run/apt-local-fonts/host",
 			})
 		}
-		if isDir("/usr/local/share/fonts") {
+
+		if nestedHostLocalFonts {
+			mounts = append(mounts, HostFontMount{
+				HostPath:  "/run/apt-local-fonts/host-local",
+				GuestPath: "/run/apt-local-fonts/host-local",
+			})
+		} else if mode == config.ModeIsolated && isDir("/usr/local/share/fonts") {
 			mounts = append(mounts, HostFontMount{
 				HostPath:  "/usr/local/share/fonts",
 				GuestPath: "/run/apt-local-fonts/host-local",
 			})
 		}
 	}
-	if isDir("/mnt/c/Windows/Fonts") {
+
+	if nestedWindowsFonts {
+		mounts = append(mounts, HostFontMount{
+			HostPath:  "/run/apt-local-fonts/windows",
+			GuestPath: "/run/apt-local-fonts/windows",
+		})
+	} else if isDir("/mnt/c/Windows/Fonts") {
 		mounts = append(mounts, HostFontMount{
 			HostPath:  "/mnt/c/Windows/Fonts",
 			GuestPath: "/run/apt-local-fonts/windows",
@@ -401,11 +513,14 @@ func PrepareFontconfig(runDir, guestRunDir string, mounts []HostFontMount) (stri
 	return filepath.ToSlash(filepath.Join(guestRunDir, "apt-local-fonts.conf")), nil
 }
 
-func appendFontconfigEnv(layout config.EnvLayout, extraEnv []string, guestRunDir string, isPrefix bool) []string {
-	if os.Getenv("FONTCONFIG_FILE") != "" || hasEnvKey(extraEnv, "FONTCONFIG_FILE") {
+func appendFontconfigEnv(layout config.EnvLayout, extraEnv []string, guestRunDir string, isPrefix bool, mounts []HostFontMount) []string {
+	if hasEnvKey(extraEnv, "FONTCONFIG_FILE") {
 		return extraEnv
 	}
-	var mounts []HostFontMount
+	curEnv := os.Getenv("FONTCONFIG_FILE")
+	if curEnv != "" && (isPrefix || !isManagedFontconfigPath(curEnv)) {
+		return extraEnv
+	}
 	if isPrefix {
 		if info, err := os.Stat("/mnt/c/Windows/Fonts"); err == nil && info.IsDir() {
 			mounts = []HostFontMount{{
@@ -414,11 +529,14 @@ func appendFontconfigEnv(layout config.EnvLayout, extraEnv []string, guestRunDir
 			}}
 		}
 		guestRunDir = layout.RunDir
-	} else {
+	} else if mounts == nil {
 		mounts = CollectHostFontMounts(layout.Config.Mode)
 	}
 	confPath, err := PrepareFontconfig(layout.RunDir, guestRunDir, mounts)
 	if err != nil || confPath == "" {
+		if !isPrefix && isManagedFontconfigPath(curEnv) {
+			return append(extraEnv, "FONTCONFIG_FILE=/etc/fonts/fonts.conf")
+		}
 		return extraEnv
 	}
 	return append(extraEnv, "FONTCONFIG_FILE="+confPath)
