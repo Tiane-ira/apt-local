@@ -191,6 +191,19 @@ libqt6quickwidgets6
 libqt6webenginewidgets6
 libqt6webenginequick6
 
+# Albert 及 Qt6 / Python / 压缩 / 计算器增量依赖
+libarchive13t64|libarchive13
+libpython3.12t64|libpython3.12
+libqalculate22t64|libqalculate22
+libqcoro6core0t64|libqcoro6core0
+libqcoro6network0t64|libqcoro6network0
+libqt6concurrent6t64|libqt6concurrent6
+libqt6keychain1
+libqt6statemachine6
+libqt6sql6-sqlite
+python3-pip
+python3-venv
+
 # 桌面库 t64 / ABI 过渡首选组
 libgtk-3-0t64|libgtk-3-0
 libatspi2.0-0t64|libatspi2.0-0
