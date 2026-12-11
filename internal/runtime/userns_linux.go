@@ -571,7 +571,26 @@ func mountDevices(stage string, gui bool) error {
 		bindFileIfPresent(filepath.Join("/dev", n), filepath.Join(devDir, n))
 	}
 	bindDirIfPresent("/dev/shm", filepath.Join(devDir, "shm"))
-	bindDirIfPresent("/dev/pts", filepath.Join(devDir, "pts"))
+
+	ptsDir := filepath.Join(devDir, "pts")
+	if err := os.MkdirAll(ptsDir, 0o755); err == nil {
+		if err := syscall.Mount("devpts", ptsDir, "devpts", syscall.MS_NOSUID|syscall.MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620"); err == nil {
+			_ = os.Symlink("pts/ptmx", filepath.Join(devDir, "ptmx"))
+		} else {
+			bindDirIfPresent("/dev/pts", ptsDir)
+			bindFileIfPresent("/dev/ptmx", filepath.Join(devDir, "ptmx"))
+		}
+	}
+
+	devSymlinks := [][2]string{
+		{"/proc/self/fd", "fd"},
+		{"/proc/self/fd/0", "stdin"},
+		{"/proc/self/fd/1", "stdout"},
+		{"/proc/self/fd/2", "stderr"},
+	}
+	for _, link := range devSymlinks {
+		_ = os.Symlink(link[0], filepath.Join(devDir, link[1]))
+	}
 
 	if gui {
 		bindDirIfPresent("/dev/dri", filepath.Join(devDir, "dri"))
