@@ -98,10 +98,6 @@ func HasDisplaySession() bool {
 	return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
 }
 
-func isRootFakedBackend(backendName string) bool {
-	return strings.HasPrefix(backendName, "userns")
-}
-
 func isKnownChromiumBasename(command string) bool {
 	base := strings.ToLower(filepath.Base(command))
 	chromiumLike := []string{
@@ -113,20 +109,21 @@ func isKnownChromiumBasename(command string) bool {
 	return slices.Contains(chromiumLike, base)
 }
 
-// AdjustGUIArgs appends --no-sandbox for known Chromium/Electron apps when running under
-// userns (where geteuid() == 0) or when APT_LOCAL_GUI_NO_SANDBOX=1.
-func AdjustGUIArgs(command string, args []string, backendName string) []string {
-	return AdjustGUIArgsWithLayout(config.EnvLayout{}, command, args, backendName)
+// AdjustGUIArgs appends --no-sandbox for known Chromium/Electron apps when running as
+// effective root (uid=0 / FakeRoot) or when APT_LOCAL_GUI_NO_SANDBOX=1.
+func AdjustGUIArgs(command string, args []string, effectiveRoot bool) []string {
+	return AdjustGUIArgsWithLayout(config.EnvLayout{}, command, args, effectiveRoot)
 }
 
 // AdjustGUIArgsWithLayout appends --no-sandbox for Chromium/Electron apps (detected by name
-// or bundle layout inside rootfs) when running under uid=0 backends (userns/proot).
-func AdjustGUIArgsWithLayout(layout config.EnvLayout, command string, args []string, backendName string) []string {
+// or bundle layout inside rootfs) when running as effective root (uid=0 / FakeRoot) or when
+// APT_LOCAL_GUI_NO_SANDBOX=1.
+func AdjustGUIArgsWithLayout(layout config.EnvLayout, command string, args []string, effectiveRoot bool) []string {
 	override := strings.TrimSpace(os.Getenv("APT_LOCAL_GUI_NO_SANDBOX"))
 	if override == "0" {
 		return args
 	}
-	if !isRootFakedBackend(backendName) && override != "1" {
+	if !effectiveRoot && override != "1" {
 		return args
 	}
 	if !IsChromiumOrElectronCommand(layout, command) {

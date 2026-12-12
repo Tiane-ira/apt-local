@@ -31,7 +31,7 @@ func (p *PrefixBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 		}
 	}
 
-	adjustedArgs := AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, p.Name())
+	adjustedArgs := AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, os.Geteuid() == 0)
 	execBin, execArgs, usedGuestLinker := resolvePrefixLinkerInvocation(rootfs, spec.Command, target, adjustedArgs)
 	if usedGuestLinker {
 		Debugf("prefix exec via guest linker=%s target=%s", execBin, target)

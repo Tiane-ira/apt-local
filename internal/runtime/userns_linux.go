@@ -53,7 +53,7 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 		extraEnv = appendIMEnv(spec.Layout, extraEnv)
 	}
 	extraEnv = appendLocaleEnv(spec.Layout, extraEnv)
-	spec.Args = AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, u.Name())
+	spec.Args = AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, spec.FakeRoot || os.Getuid() == 0)
 
 	if spec.Layout.Config.Mode != config.ModeIsolated && u.UseKernelOverlay && spec.Layout.WorkDir != "" && spec.OvlWorkDir == "" {
 		if mkErr := os.MkdirAll(spec.Layout.WorkDir, 0o755); mkErr == nil {

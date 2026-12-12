@@ -37,28 +37,32 @@ func TestDBusSocketAndAdjustGUIArgs(t *testing.T) {
 		t.Fatalf("DBusUnixSocketPath = %q, want /run/user/1000/bus", sock)
 	}
 
-	// UserNS backends run with uid=0 inside the namespace and must inject --no-sandbox for Electron apps like utools.
-	for _, backend := range []string{"userns+overlayfs", "userns+bind-merge"} {
-		uArgs := AdjustGUIArgs("/opt/uTools/utools", []string{"--flag"}, backend)
-		if len(uArgs) != 2 || uArgs[0] != "--no-sandbox" || uArgs[1] != "--flag" {
-			t.Fatalf("AdjustGUIArgs(%s, utools) = %v", backend, uArgs)
+	// Non-root UserNS and Prefix runs preserve Chromium/Electron native sandbox unless forced.
+	for _, cmd := range []string{"ungoogled-chromium", "/opt/uTools/utools"} {
+		args := AdjustGUIArgs(cmd, []string{"--flag"}, false)
+		if len(args) != 1 || args[0] != "--flag" {
+			t.Fatalf("AdjustGUIArgs(%q, effectiveRoot=false) = %v", cmd, args)
 		}
 	}
 
-	// Prefix backend does not fake uid=0 unless explicitly overridden.
-	pArgs := AdjustGUIArgs("utools", []string{"--flag"}, "prefix")
-	if len(pArgs) != 1 || pArgs[0] != "--flag" {
-		t.Fatalf("AdjustGUIArgs(prefix, utools) = %v", pArgs)
+	// Effective root (FakeRoot / uid=0) must inject --no-sandbox without duplicating it.
+	rootArgs := AdjustGUIArgs("/opt/uTools/utools", []string{"--flag"}, true)
+	if len(rootArgs) != 2 || rootArgs[0] != "--no-sandbox" || rootArgs[1] != "--flag" {
+		t.Fatalf("AdjustGUIArgs(utools, effectiveRoot=true) = %v", rootArgs)
+	}
+	noDup := AdjustGUIArgs("ungoogled-chromium", []string{"--no-sandbox", "--flag"}, true)
+	if len(noDup) != 2 || noDup[0] != "--no-sandbox" || noDup[1] != "--flag" {
+		t.Fatalf("AdjustGUIArgs(noDup) = %v", noDup)
 	}
 
 	t.Setenv("APT_LOCAL_GUI_NO_SANDBOX", "1")
-	pArgsForced := AdjustGUIArgs("utools", []string{"--flag"}, "prefix")
-	if len(pArgsForced) != 2 || pArgsForced[0] != "--no-sandbox" {
-		t.Fatalf("AdjustGUIArgs(prefix, forced) = %v", pArgsForced)
+	forced := AdjustGUIArgs("ungoogled-chromium", []string{"--flag"}, false)
+	if len(forced) != 2 || forced[0] != "--no-sandbox" || forced[1] != "--flag" {
+		t.Fatalf("AdjustGUIArgs(forced) = %v", forced)
 	}
 
 	t.Setenv("APT_LOCAL_GUI_NO_SANDBOX", "0")
-	optOut := AdjustGUIArgs("utools", []string{"--flag"}, "userns+overlayfs")
+	optOut := AdjustGUIArgs("utools", []string{"--flag"}, true)
 	if len(optOut) != 1 || optOut[0] != "--flag" {
 		t.Fatalf("AdjustGUIArgs(opt-out) = %v", optOut)
 	}
@@ -85,20 +89,32 @@ func TestAdjustGUIArgsWithLayoutDetectsElectronAndDesktop(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(appsDir, "gtk-tool.desktop"), []byte("[Desktop Entry]\nName=GTK\nExec=/usr/bin/gtk-tool %U\n"), 0o644)
 
 	if err := os.Symlink("/opt/CustomApp/custom-electron", filepath.Join(binDir, "custom-link")); err == nil {
-		gotLink := AdjustGUIArgsWithLayout(layout, "custom-link", nil, "userns+overlayfs")
-		if len(gotLink) != 1 || gotLink[0] != "--no-sandbox" {
-			t.Fatalf("expected --no-sandbox via symlink detection, got %v", gotLink)
+		gotLinkRoot := AdjustGUIArgsWithLayout(layout, "custom-link", nil, true)
+		if len(gotLinkRoot) != 1 || gotLinkRoot[0] != "--no-sandbox" {
+			t.Fatalf("expected --no-sandbox via symlink detection when root, got %v", gotLinkRoot)
+		}
+		gotLinkNonRoot := AdjustGUIArgsWithLayout(layout, "custom-link", []string{"--foo"}, false)
+		if len(gotLinkNonRoot) != 1 || gotLinkNonRoot[0] != "--foo" {
+			t.Fatalf("expected non-root symlink args untouched, got %v", gotLinkNonRoot)
 		}
 	}
 
-	gotDirect := AdjustGUIArgsWithLayout(layout, "/opt/CustomApp/custom-electron", []string{"--foo"}, "userns+overlayfs")
+	gotDirect := AdjustGUIArgsWithLayout(layout, "/opt/CustomApp/custom-electron", []string{"--foo"}, true)
 	if len(gotDirect) != 2 || gotDirect[0] != "--no-sandbox" {
-		t.Fatalf("expected --no-sandbox for Electron dir markers, got %v", gotDirect)
+		t.Fatalf("expected --no-sandbox for Electron dir markers when root, got %v", gotDirect)
+	}
+	gotDirectNonRoot := AdjustGUIArgsWithLayout(layout, "/opt/CustomApp/custom-electron", []string{"--foo"}, false)
+	if len(gotDirectNonRoot) != 1 || gotDirectNonRoot[0] != "--foo" {
+		t.Fatalf("expected non-root Electron dir args untouched, got %v", gotDirectNonRoot)
 	}
 
-	gotWrap := AdjustGUIArgsWithLayout(layout, "custom-wrap", nil, "userns+bind-merge")
+	gotWrap := AdjustGUIArgsWithLayout(layout, "custom-wrap", nil, true)
 	if len(gotWrap) != 1 || gotWrap[0] != "--no-sandbox" {
-		t.Fatalf("expected --no-sandbox for shell wrapper around Electron app, got %v", gotWrap)
+		t.Fatalf("expected --no-sandbox for shell wrapper around Electron app when root, got %v", gotWrap)
+	}
+	gotWrapNonRoot := AdjustGUIArgsWithLayout(layout, "custom-wrap", []string{"--bar"}, false)
+	if len(gotWrapNonRoot) != 1 || gotWrapNonRoot[0] != "--bar" {
+		t.Fatalf("expected non-root wrapper args untouched, got %v", gotWrapNonRoot)
 	}
 
 	// AppImage wrapper pointing to /opt/apt-local-appimages/<pkg>/AppRun with nested Chromium markers.
@@ -108,18 +124,25 @@ func TestAdjustGUIArgsWithLayoutDetectsElectronAndDesktop(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(appImgDir, "AppRun"), []byte("#!/bin/sh\nexec \"$HERE/usr/lib/my-browser/browser\" \"$@\"\n"), 0o755)
 	_ = os.WriteFile(filepath.Join(nestedBinDir, "icudtl.dat"), []byte("icu"), 0o644)
 	_ = os.WriteFile(filepath.Join(binDir, "my-browser"), []byte("#!/bin/sh\nif [ -e \"/opt/apt-local-appimages/my-browser/AppRun\" ]; then APPDIR=\"/opt/apt-local-appimages/my-browser\"; fi\nexec \"$APPDIR/AppRun\" \"$@\"\n"), 0o755)
-	gotAppImage := AdjustGUIArgsWithLayout(layout, "my-browser", []string{"--incognito"}, "userns+overlayfs")
-	if len(gotAppImage) != 2 || gotAppImage[0] != "--no-sandbox" || gotAppImage[1] != "--incognito" {
-		t.Fatalf("expected --no-sandbox for nested AppImage Chromium app, got %v", gotAppImage)
+	gotAppImageRoot := AdjustGUIArgsWithLayout(layout, "my-browser", []string{"--incognito"}, true)
+	if len(gotAppImageRoot) != 2 || gotAppImageRoot[0] != "--no-sandbox" || gotAppImageRoot[1] != "--incognito" {
+		t.Fatalf("expected --no-sandbox for nested AppImage Chromium app when root, got %v", gotAppImageRoot)
+	}
+	gotAppImageNonRoot := AdjustGUIArgsWithLayout(layout, "my-browser", []string{"--incognito"}, false)
+	if len(gotAppImageNonRoot) != 1 || gotAppImageNonRoot[0] != "--incognito" {
+		t.Fatalf("expected non-root AppImage Chromium args untouched, got %v", gotAppImageNonRoot)
 	}
 
-	gotCLI := AdjustGUIArgsWithLayout(layout, "plain-cli", []string{"--version"}, "userns+overlayfs")
+	gotCLI := AdjustGUIArgsWithLayout(layout, "plain-cli", []string{"--version"}, true)
 	if len(gotCLI) != 1 || gotCLI[0] != "--version" {
 		t.Fatalf("expected plain CLI untouched, got %v", gotCLI)
 	}
 
 	if !ShouldAutoEnableGUI(layout, "custom-wrap") {
 		t.Fatalf("expected ShouldAutoEnableGUI true for Electron wrapper")
+	}
+	if !ShouldAutoEnableGUI(layout, "my-browser") {
+		t.Fatalf("expected ShouldAutoEnableGUI true for AppImage Chromium app")
 	}
 	if !ShouldAutoEnableGUI(layout, "gtk-tool") {
 		t.Fatalf("expected ShouldAutoEnableGUI true for .desktop command")
