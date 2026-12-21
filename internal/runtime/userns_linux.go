@@ -53,6 +53,16 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 		extraEnv = appendIMEnv(spec.Layout, extraEnv)
 	}
 	extraEnv = appendLocaleEnv(spec.Layout, extraEnv)
+	if spec.Layout.Config.Mode == config.ModeIsolated && !spec.FakeRoot {
+		stateDir := ""
+		if spec.Layout.RunDir != "" {
+			stateDir = filepath.Dir(filepath.Dir(filepath.Dir(spec.Layout.RunDir)))
+		}
+		if bridgeSock := EnsureHostBridge(stateDir); bridgeSock != "" {
+			spec.HostBridgeSocket = bridgeSock
+			extraEnv = append(extraEnv, HostBridgeEnv+"="+bridgeSock)
+		}
+	}
 	spec.Args = AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, spec.FakeRoot || os.Getuid() == 0)
 
 	if spec.Layout.Config.Mode != config.ModeIsolated && u.UseKernelOverlay && spec.Layout.WorkDir != "" && spec.OvlWorkDir == "" {
@@ -524,8 +534,10 @@ func mountRuntimeDirs(stage string, spec ExecSpec) error {
 	bindDirIfPresent(spec.Layout.LogsDir, filepath.Join(stage, "var", "log"))
 	bindDirIfPresent("/tmp", filepath.Join(stage, "tmp"))
 
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		bindDirIfPresent(home, filepath.Join(stage, strings.TrimPrefix(home, "/")))
+	home, _ := os.UserHomeDir()
+	homeMounted := false
+	if home != "" {
+		homeMounted = bindDirIfPresent(home, filepath.Join(stage, strings.TrimPrefix(home, "/")))
 	}
 
 	if spec.Layout.Config.Mode == config.ModeIsolated {
@@ -537,9 +549,9 @@ func mountRuntimeDirs(stage string, spec ExecSpec) error {
 		}
 	}
 
+	xdg := os.Getenv("XDG_RUNTIME_DIR")
+	xdgMounted := false
 	if spec.GUIPassthrough {
-		xdg := os.Getenv("XDG_RUNTIME_DIR")
-		xdgMounted := false
 		if xdg != "" {
 			xdgMounted = bindDirIfPresent(xdg, filepath.Join(stage, strings.TrimPrefix(xdg, "/")))
 		}
@@ -566,6 +578,12 @@ func mountRuntimeDirs(stage string, spec ExecSpec) error {
 			bindDirReadOnlyIfPresent(fm.HostPath, filepath.Join(stage, strings.TrimPrefix(fm.GuestPath, "/")))
 		}
 		bindDirReadOnlyIfPresent("/mnt/c/Windows/Fonts", filepath.Join(stage, "mnt", "c", "Windows", "Fonts"))
+	}
+
+	if spec.HostBridgeSocket != "" &&
+		(!xdgMounted || !isPathWithin(spec.HostBridgeSocket, xdg)) &&
+		(!homeMounted || !isPathWithin(spec.HostBridgeSocket, home)) {
+		bindFileIfPresent(spec.HostBridgeSocket, filepath.Join(stage, strings.TrimPrefix(spec.HostBridgeSocket, "/")))
 	}
 
 	return nil

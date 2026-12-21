@@ -471,9 +471,75 @@ func collectHostFontMountsWithProbe(mode string, isDir, hasEntries func(string) 
 	return mounts
 }
 
+// HostFontRenderPrefs captures key host fontconfig rendering settings (subpixel layout and hinting)
+// so isolated runtimes do not override the host desktop's font rendering profile.
+type HostFontRenderPrefs struct {
+	RGBA      string
+	HintStyle string
+}
+
+// DetectHostFontRenderPrefs inspects a fontconfig conf.d directory (default /etc/fonts/conf.d)
+// to mirror the host's subpixel (rgba) and hintstyle settings inside isolated runtimes.
+func DetectHostFontRenderPrefs(confDir string) HostFontRenderPrefs {
+	if confDir == "" {
+		confDir = "/etc/fonts/conf.d"
+	}
+	entries, err := os.ReadDir(confDir)
+	if err != nil || len(entries) == 0 {
+		return HostFontRenderPrefs{}
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	slices.Sort(names)
+
+	var prefs HostFontRenderPrefs
+	for _, name := range names {
+		lower := strings.ToLower(name)
+		if !strings.HasSuffix(lower, ".conf") {
+			continue
+		}
+		switch {
+		case strings.Contains(lower, "sub-pixel-vrgb"):
+			prefs.RGBA = "vrgb"
+		case strings.Contains(lower, "sub-pixel-vbgr"):
+			prefs.RGBA = "vbgr"
+		case strings.Contains(lower, "sub-pixel-rgb"):
+			prefs.RGBA = "rgb"
+		case strings.Contains(lower, "sub-pixel-bgr"):
+			prefs.RGBA = "bgr"
+		case strings.Contains(lower, "sub-pixel-none"):
+			prefs.RGBA = "none"
+		}
+		switch {
+		case strings.Contains(lower, "hinting-none"):
+			prefs.HintStyle = "hintnone"
+		case strings.Contains(lower, "hinting-slight"):
+			prefs.HintStyle = "hintslight"
+		case strings.Contains(lower, "hinting-medium"):
+			prefs.HintStyle = "hintmedium"
+		case strings.Contains(lower, "hinting-full"):
+			prefs.HintStyle = "hintfull"
+		}
+	}
+	// If the host has an active conf.d without any sub-pixel rule enabled (e.g. Kylin/Debian default),
+	// explicitly set rgba=none so Ubuntu runtime's 10-sub-pixel-rgb.conf does not force subpixel RGB.
+	if prefs.RGBA == "" {
+		prefs.RGBA = "none"
+	}
+	return prefs
+}
+
 // PrepareFontconfig creates mountpoint stubs in runDir and writes apt-local-fonts.conf
 // referencing both standard system fontconfig rules and mounted host/Windows font paths.
 func PrepareFontconfig(runDir, guestRunDir string, mounts []HostFontMount) (string, error) {
+	return PrepareFontconfigWithPrefs(runDir, guestRunDir, mounts, HostFontRenderPrefs{})
+}
+
+// PrepareFontconfigWithPrefs creates mountpoint stubs in runDir and writes apt-local-fonts.conf
+// prioritizing mounted host font directories and aligning rendering properties with host prefs.
+func PrepareFontconfigWithPrefs(runDir, guestRunDir string, mounts []HostFontMount, prefs HostFontRenderPrefs) (string, error) {
 	if runDir == "" || len(mounts) == 0 {
 		return "", nil
 	}
@@ -485,10 +551,6 @@ func PrepareFontconfig(runDir, guestRunDir string, mounts []HostFontMount) (stri
 	buf.WriteString("<?xml version=\"1.0\"?>\n")
 	buf.WriteString("<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n")
 	buf.WriteString("<fontconfig>\n")
-	buf.WriteString("  <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>\n")
-	buf.WriteString("  <dir>/usr/share/fonts</dir>\n")
-	buf.WriteString("  <dir>/usr/local/share/fonts</dir>\n")
-	buf.WriteString("  <dir prefix=\"xdg\">fonts</dir>\n")
 	for _, m := range mounts {
 		rel := strings.TrimPrefix(m.GuestPath, "/run/")
 		if rel != m.GuestPath {
@@ -496,8 +558,23 @@ func PrepareFontconfig(runDir, guestRunDir string, mounts []HostFontMount) (stri
 		}
 		buf.WriteString(fmt.Sprintf("  <dir>%s</dir>\n", xmlEscapeText(m.GuestPath)))
 	}
+	buf.WriteString("  <include ignore_missing=\"yes\">/etc/fonts/fonts.conf</include>\n")
+	buf.WriteString("  <dir>/usr/share/fonts</dir>\n")
+	buf.WriteString("  <dir>/usr/local/share/fonts</dir>\n")
+	buf.WriteString("  <dir prefix=\"xdg\">fonts</dir>\n")
 	buf.WriteString("  <cachedir>/var/cache/fontconfig</cachedir>\n")
 	buf.WriteString("  <cachedir prefix=\"xdg\">fontconfig</cachedir>\n")
+	if prefs.RGBA != "" || prefs.HintStyle != "" {
+		buf.WriteString("  <match target=\"font\">\n")
+		if prefs.RGBA != "" {
+			buf.WriteString(fmt.Sprintf("    <edit name=\"rgba\" mode=\"assign\"><const>%s</const></edit>\n", xmlEscapeText(prefs.RGBA)))
+		}
+		if prefs.HintStyle != "" {
+			buf.WriteString(fmt.Sprintf("    <edit name=\"hintstyle\" mode=\"assign\"><const>%s</const></edit>\n", xmlEscapeText(prefs.HintStyle)))
+		}
+		buf.WriteString("  </match>\n")
+		buf.WriteString("  <include ignore_missing=\"yes\" prefix=\"xdg\">fontconfig/fonts.conf</include>\n")
+	}
 	buf.WriteString("</fontconfig>\n")
 
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
@@ -518,6 +595,7 @@ func appendFontconfigEnv(layout config.EnvLayout, extraEnv []string, guestRunDir
 	if curEnv != "" && (isPrefix || !isManagedFontconfigPath(curEnv)) {
 		return extraEnv
 	}
+	var prefs HostFontRenderPrefs
 	if isPrefix {
 		if info, err := os.Stat("/mnt/c/Windows/Fonts"); err == nil && info.IsDir() {
 			mounts = []HostFontMount{{
@@ -526,10 +604,15 @@ func appendFontconfigEnv(layout config.EnvLayout, extraEnv []string, guestRunDir
 			}}
 		}
 		guestRunDir = layout.RunDir
-	} else if mounts == nil {
-		mounts = CollectHostFontMounts(layout.Config.Mode)
+	} else {
+		if mounts == nil {
+			mounts = CollectHostFontMounts(layout.Config.Mode)
+		}
+		if !IsNestedIsolatedEnv() {
+			prefs = DetectHostFontRenderPrefs("/etc/fonts/conf.d")
+		}
 	}
-	confPath, err := PrepareFontconfig(layout.RunDir, guestRunDir, mounts)
+	confPath, err := PrepareFontconfigWithPrefs(layout.RunDir, guestRunDir, mounts, prefs)
 	if err != nil || confPath == "" {
 		if !isPrefix && isManagedFontconfigPath(curEnv) {
 			return append(extraEnv, "FONTCONFIG_FILE=/etc/fonts/fonts.conf")

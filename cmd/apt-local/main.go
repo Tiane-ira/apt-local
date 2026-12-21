@@ -47,6 +47,12 @@ func main() {
 				os.Exit(1)
 			}
 			os.Exit(0)
+		case "__internal-host-bridge":
+			if err := aptruntime.RunInternalHostBridge(); err != nil {
+				fmt.Fprintf(os.Stderr, "apt-local internal-host-bridge: %v\n", err)
+				os.Exit(1)
+			}
+			os.Exit(0)
 		}
 	}
 
@@ -1470,6 +1476,18 @@ func buildShellCmd() *cobra.Command {
 		Use:   "shell",
 		Short: "Open an interactive shell inside the local or shared runtime environment",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if aptruntime.ShouldForwardToHostBridge() {
+				cwd, _ := os.Getwd()
+				if handled, code, err := aptruntime.ExecViaHostBridge(cmd.Context(), aptruntime.BuildBridgeShellArgs(useRuntime, backend, gui), cwd); handled {
+					if err != nil {
+						return err
+					}
+					if code != 0 {
+						os.Exit(code)
+					}
+					return nil
+				}
+			}
 			shell := os.Getenv("SHELL")
 			if shell == "" {
 				shell = "/bin/bash"
@@ -2126,6 +2144,13 @@ func buildDoctorCmd() *cobra.Command {
 }
 
 func executeCommand(ctx context.Context, useRuntime bool, backendOverride string, gui bool, command string, args []string, allowShimRoute bool) (int, error) {
+	if aptruntime.ShouldForwardToHostBridge() {
+		cwd, _ := os.Getwd()
+		bridgeArgs := aptruntime.BuildBridgeRunArgs(useRuntime, backendOverride, gui, command, args)
+		if handled, code, err := aptruntime.ExecViaHostBridge(ctx, bridgeArgs, cwd); handled {
+			return code, err
+		}
+	}
 	mgr, layout, err := resolveCommandEnvLayout(useRuntime, command, allowShimRoute)
 	if err != nil {
 		return 1, err
