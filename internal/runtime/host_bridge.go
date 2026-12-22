@@ -20,10 +20,12 @@ const (
 )
 
 type bridgeRequest struct {
-	Op       string   `json:"op"`
-	Args     []string `json:"args,omitempty"`
-	Cwd      string   `json:"cwd,omitempty"`
-	ExtraEnv []string `json:"extra_env,omitempty"`
+	Op         string   `json:"op"`
+	Command    string   `json:"command,omitempty"`
+	Args       []string `json:"args,omitempty"`
+	Cwd        string   `json:"cwd,omitempty"`
+	ExtraEnv   []string `json:"extra_env,omitempty"`
+	CommandEnv []string `json:"command_env,omitempty"`
 }
 
 type bridgeResponse struct {
@@ -41,6 +43,13 @@ func HostBridgeDisabled() bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
+// IsInsideAptLocalEnv reports whether the current process is already running inside
+// any apt-local environment (either default/host-aware or runtime/isolated).
+func IsInsideAptLocalEnv() bool {
+	return strings.TrimSpace(os.Getenv("APT_LOCAL_ACTIVE_ENV")) != "" ||
+		strings.TrimSpace(os.Getenv("APT_LOCAL_MODE")) != ""
+}
+
 // IsNestedIsolatedEnv reports whether the current process is running inside an isolated apt-local runtime.
 func IsNestedIsolatedEnv() bool {
 	return os.Getenv("APT_LOCAL_MODE") == config.ModeIsolated ||
@@ -48,9 +57,9 @@ func IsNestedIsolatedEnv() bool {
 }
 
 // ShouldForwardToHostBridge reports whether the current apt-local invocation should
-// delegate execution back to the host launch bridge instead of nesting inside runtime.
+// delegate execution back to the host launch bridge instead of nesting inside default/runtime.
 func ShouldForwardToHostBridge() bool {
-	return !HostBridgeDisabled() && IsNestedIsolatedEnv() && strings.TrimSpace(os.Getenv(HostBridgeEnv)) != ""
+	return !HostBridgeDisabled() && IsInsideAptLocalEnv() && strings.TrimSpace(os.Getenv(HostBridgeEnv)) != ""
 }
 
 // BuildBridgeRunArgs reconstructs canonical `apt-local run ...` CLI arguments for host-bridge forwarding.
@@ -96,6 +105,61 @@ func validateBridgeExecArgs(args []string) error {
 	default:
 		return fmt.Errorf("unsupported host-bridge subcommand %q", args[0])
 	}
+}
+
+// ParseHostExecArgs splits raw arguments passed to `__internal-host-exec [--] [KEY=VAL ...] <cmd> [args...]`
+// into command env assignments, the command path/name, and command arguments.
+func ParseHostExecArgs(raw []string) (cmdEnv []string, command string, args []string, err error) {
+	rest := raw
+	if len(rest) > 0 && rest[0] == "--" {
+		rest = rest[1:]
+	}
+	for len(rest) > 0 {
+		tok := rest[0]
+		if tok == "" {
+			rest = rest[1:]
+			continue
+		}
+		if tok == "env" && len(rest) > 1 && !strings.HasPrefix(rest[1], "-") {
+			rest = rest[1:]
+			continue
+		}
+		if isLeadingEnvAssignment(tok) {
+			cmdEnv = append(cmdEnv, tok)
+			rest = rest[1:]
+			continue
+		}
+		break
+	}
+	if len(rest) == 0 {
+		return nil, "", nil, fmt.Errorf("missing command to execute on host")
+	}
+	return cmdEnv, rest[0], rest[1:], nil
+}
+
+func isLeadingEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 || strings.HasPrefix(tok, "/") || strings.HasPrefix(tok, "-") {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+		if i == 0 && c >= '0' && c <= '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func buildBridgeHostCommandEnv(hostEnv, callerExtra, cmdEnv []string) []string {
+	base := buildBridgeExecEnv(hostEnv, callerExtra)
+	if len(cmdEnv) == 0 {
+		return base
+	}
+	return mergeEnv(base, cmdEnv)
 }
 
 func resolveHostBridgeSocketPath(stateDir string) string {
@@ -151,6 +215,8 @@ func collectSafeBridgeCallerEnv() []string {
 		"APT_LOCAL_DEBUG",
 		"APT_LOCAL_GUI_NO_SANDBOX",
 		"APT_LOCAL_NO_SECRET_FALLBACK",
+		"DESKTOP_STARTUP_ID",
+		"XDG_ACTIVATION_TOKEN",
 		"DISPLAY",
 		"WAYLAND_DISPLAY",
 		"XAUTHORITY",
@@ -182,7 +248,8 @@ func buildBridgeExecEnv(hostEnv, callerExtra []string) []string {
 			continue
 		}
 		switch k {
-		case "APT_LOCAL_DEBUG", "APT_LOCAL_GUI_NO_SANDBOX", "APT_LOCAL_NO_SECRET_FALLBACK":
+		case "APT_LOCAL_DEBUG", "APT_LOCAL_GUI_NO_SANDBOX", "APT_LOCAL_NO_SECRET_FALLBACK",
+			"DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN":
 			overrides = append(overrides, entry)
 		case "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS":
 			// Only backfill display/bus vars if the host bridge did not already have them.
@@ -195,6 +262,13 @@ func buildBridgeExecEnv(hostEnv, callerExtra []string) []string {
 		return cleanHost
 	}
 	return mergeEnv(cleanHost, overrides)
+}
+
+func withWorkDirEnv(env []string, dir string) []string {
+	if dir == "" {
+		return env
+	}
+	return mergeEnv(env, []string{"PWD=" + dir})
 }
 
 func resolveHostWorkDir(requested string) string {

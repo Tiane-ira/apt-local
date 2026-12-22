@@ -52,8 +52,13 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 		extraEnv = appendFontconfigEnv(spec.Layout, extraEnv, "/run", false, spec.HostFontMounts)
 		extraEnv = appendIMEnv(spec.Layout, extraEnv)
 	}
+	exe, err := os.Executable()
+	if err != nil {
+		return 1, fmt.Errorf("resolve executable: %w", err)
+	}
+
 	extraEnv = appendLocaleEnv(spec.Layout, extraEnv)
-	if spec.Layout.Config.Mode == config.ModeIsolated && !spec.FakeRoot {
+	if !spec.FakeRoot {
 		stateDir := ""
 		if spec.Layout.RunDir != "" {
 			stateDir = filepath.Dir(filepath.Dir(filepath.Dir(spec.Layout.RunDir)))
@@ -61,6 +66,22 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 		if bridgeSock := EnsureHostBridge(stateDir); bridgeSock != "" {
 			spec.HostBridgeSocket = bridgeSock
 			extraEnv = append(extraEnv, HostBridgeEnv+"="+bridgeSock)
+			if spec.GUIPassthrough && spec.Layout.WorkDir != "" && !IsInsideAptLocalEnv() {
+				spec.HostDesktopMounts = append(spec.HostDesktopMounts, PrepareHostDesktopProxies(
+					resolveHostUserApplicationsDir(),
+					"",
+					filepath.Join(spec.Layout.WorkDir, "host-desktops"),
+					exe,
+				)...)
+				if spec.Layout.Config.Mode == config.ModeHostAware {
+					spec.HostDesktopMounts = append(spec.HostDesktopMounts, PrepareHostDesktopProxies(
+						"/usr/share/applications",
+						filepath.Join(spec.Layout.RootFS, "usr", "share", "applications"),
+						filepath.Join(spec.Layout.WorkDir, "host-sys-desktops"),
+						exe,
+					)...)
+				}
+			}
 		}
 	}
 	spec.Args = AdjustGUIArgsWithLayout(spec.Layout, spec.Command, spec.Args, spec.FakeRoot || os.Getuid() == 0)
@@ -83,11 +104,6 @@ func (u *UserNSBackend) Exec(ctx context.Context, spec ExecSpec) (int, error) {
 	payload, err := json.Marshal(spec)
 	if err != nil {
 		return 1, fmt.Errorf("marshal exec spec: %w", err)
-	}
-
-	exe, err := os.Executable()
-	if err != nil {
-		return 1, fmt.Errorf("resolve executable: %w", err)
 	}
 
 	// Pin this goroutine to its OS thread so Pdeathsig fires only when this Exec invocation dies,
@@ -584,6 +600,12 @@ func mountRuntimeDirs(stage string, spec ExecSpec) error {
 		(!xdgMounted || !isPathWithin(spec.HostBridgeSocket, xdg)) &&
 		(!homeMounted || !isPathWithin(spec.HostBridgeSocket, home)) {
 		bindFileIfPresent(spec.HostBridgeSocket, filepath.Join(stage, strings.TrimPrefix(spec.HostBridgeSocket, "/")))
+	}
+	for _, dm := range spec.HostDesktopMounts {
+		guestPath := filepath.Join(stage, strings.TrimPrefix(dm.GuestPath, "/"))
+		if info, err := os.Stat(guestPath); err == nil && !info.IsDir() {
+			bindFileReadOnlyIfPresent(dm.ProxyPath, guestPath)
+		}
 	}
 
 	return nil

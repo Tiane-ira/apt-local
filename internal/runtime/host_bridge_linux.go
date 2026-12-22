@@ -226,6 +226,58 @@ func ExecViaHostBridge(ctx context.Context, args []string, cwd string) (bool, in
 	if !ShouldForwardToHostBridge() {
 		return false, 0, nil
 	}
+	return sendExecToHostBridge(ctx, bridgeRequest{
+		Op:       "exec",
+		Args:     args,
+		Cwd:      cwd,
+		ExtraEnv: collectSafeBridgeCallerEnv(),
+	})
+}
+
+// RunInternalHostExec executes a host-side application command (typically triggered from a
+// proxied ~/.local/share/applications/*.desktop entry inside an isolated runtime).
+// When running inside an isolated runtime with an active Host Launch Bridge, it forwards the
+// command to the real host mount/user namespace; otherwise it executes locally as a fallback.
+func RunInternalHostExec(ctx context.Context, rawArgs []string) (int, error) {
+	cmdEnv, command, args, err := ParseHostExecArgs(rawArgs)
+	if err != nil {
+		return 1, err
+	}
+	cwd, _ := os.Getwd()
+	if ShouldForwardToHostBridge() {
+		handled, code, bErr := sendExecToHostBridge(ctx, bridgeRequest{
+			Op:         "host-exec",
+			Command:    command,
+			Args:       args,
+			Cwd:        cwd,
+			ExtraEnv:   collectSafeBridgeCallerEnv(),
+			CommandEnv: cmdEnv,
+		})
+		if handled {
+			return code, bErr
+		}
+	}
+
+	cmd := exec.CommandContext(ctx, command, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	if len(cmdEnv) > 0 {
+		cmd.Env = mergeEnv(os.Environ(), cmdEnv)
+	}
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			return exitErr.ExitCode(), nil
+		}
+		return 1, err
+	}
+	return 0, nil
+}
+
+func sendExecToHostBridge(ctx context.Context, req bridgeRequest) (bool, int, error) {
 	sockPath := os.Getenv(HostBridgeEnv)
 	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sockPath, Net: "unix"})
 	if err != nil {
@@ -234,12 +286,6 @@ func ExecViaHostBridge(ctx context.Context, args []string, cwd string) (bool, in
 	}
 	defer conn.Close()
 
-	req := bridgeRequest{
-		Op:       "exec",
-		Args:     args,
-		Cwd:      cwd,
-		ExtraEnv: collectSafeBridgeCallerEnv(),
-	}
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return false, 0, nil
@@ -393,15 +439,22 @@ func (s *hostBridgeServer) handleConn(conn *net.UnixConn) {
 			writeBridgeResponse(conn, bridgeResponse{OK: false, Error: err.Error()})
 			return
 		}
-		s.handleExec(conn, req, receivedFDs)
+		s.handleExec(conn, s.exe, req.Args, req.Cwd, buildBridgeExecEnv(s.hostEnv, req.ExtraEnv), receivedFDs)
 		// Ownership of receivedFDs was transferred to os.File handles inside handleExec.
+		receivedFDs = nil
+	case "host-exec":
+		if req.Command == "" {
+			writeBridgeResponse(conn, bridgeResponse{OK: false, Error: "missing host-exec command"})
+			return
+		}
+		s.handleExec(conn, req.Command, req.Args, req.Cwd, buildBridgeHostCommandEnv(s.hostEnv, req.ExtraEnv, req.CommandEnv), receivedFDs)
 		receivedFDs = nil
 	default:
 		writeBridgeResponse(conn, bridgeResponse{OK: false, Error: fmt.Sprintf("unknown op %q", req.Op)})
 	}
 }
 
-func (s *hostBridgeServer) handleExec(conn *net.UnixConn, req bridgeRequest, fds []int) {
+func (s *hostBridgeServer) handleExec(conn *net.UnixConn, targetExe string, args []string, cwd string, env []string, fds []int) {
 	var files []*os.File
 	closeFiles := func() {
 		for _, f := range files {
@@ -413,9 +466,10 @@ func (s *hostBridgeServer) handleExec(conn *net.UnixConn, req bridgeRequest, fds
 	}
 	defer closeFiles()
 
-	cmd := exec.Command(s.exe, req.Args...)
-	cmd.Dir = resolveHostWorkDir(req.Cwd)
-	cmd.Env = buildBridgeExecEnv(s.hostEnv, req.ExtraEnv)
+	workDir := resolveHostWorkDir(cwd)
+	cmd := exec.Command(targetExe, args...)
+	cmd.Dir = workDir
+	cmd.Env = withWorkDirEnv(env, workDir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	if len(fds) >= 3 {

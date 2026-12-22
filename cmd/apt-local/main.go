@@ -53,6 +53,13 @@ func main() {
 				os.Exit(1)
 			}
 			os.Exit(0)
+		case "__internal-host-exec":
+			code, err := aptruntime.RunInternalHostExec(context.Background(), os.Args[2:])
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "apt-local host-exec: %v\n", err)
+				os.Exit(1)
+			}
+			os.Exit(code)
 		}
 	}
 

@@ -18,3 +18,8 @@ func RunInternalHostBridge() error {
 func ExecViaHostBridge(ctx context.Context, args []string, cwd string) (bool, int, error) {
 	return false, 0, nil
 }
+
+// RunInternalHostExec is a no-op on non-Linux hosts.
+func RunInternalHostExec(ctx context.Context, rawArgs []string) (int, error) {
+	return 1, nil
+}

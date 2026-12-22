@@ -111,8 +111,14 @@ func TestShouldForwardToHostBridge(t *testing.T) {
 	t.Setenv(hostBridgeDisableEnv, "")
 	t.Setenv("APT_LOCAL_MODE", config.ModeHostAware)
 	t.Setenv("APT_LOCAL_ACTIVE_ENV", config.LocalEnvName)
+	if !ShouldForwardToHostBridge() {
+		t.Fatalf("expected ShouldForwardToHostBridge true inside default/host-aware env with bridge socket")
+	}
+
+	t.Setenv("APT_LOCAL_MODE", "")
+	t.Setenv("APT_LOCAL_ACTIVE_ENV", "")
 	if ShouldForwardToHostBridge() {
-		t.Fatalf("expected ShouldForwardToHostBridge false outside isolated runtime")
+		t.Fatalf("expected ShouldForwardToHostBridge false on real host outside apt-local")
 	}
 }
 
@@ -162,5 +168,88 @@ func TestDetectHostFontRenderPrefsAndPrepareFontconfigWithPrefs(t *testing.T) {
 		!strings.Contains(xml, `<edit name="hintstyle" mode="assign"><const>hintslight</const></edit>`) ||
 		!strings.Contains(xml, `<include ignore_missing="yes" prefix="xdg">fontconfig/fonts.conf</include>`) {
 		t.Fatalf("expected host font render prefs and user config override in XML:\n%s", xml)
+	}
+}
+
+func TestParseHostExecArgsAndPrepareHostDesktopProxies(t *testing.T) {
+	envVars, cmd, args, err := ParseHostExecArgs([]string{"--", "/home/u/app/idea/bin/idea", "/tmp/a.sql"})
+	if err != nil {
+		t.Fatalf("ParseHostExecArgs(basic): %v", err)
+	}
+	if len(envVars) != 0 || cmd != "/home/u/app/idea/bin/idea" || !slices.Equal(args, []string{"/tmp/a.sql"}) {
+		t.Fatalf("ParseHostExecArgs(basic) = (%v, %q, %v)", envVars, cmd, args)
+	}
+
+	envVars2, cmd2, args2, err := ParseHostExecArgs([]string{"--", "env", "FOO=bar", "BAZ=1", "/usr/bin/app", "--flag"})
+	if err != nil {
+		t.Fatalf("ParseHostExecArgs(env): %v", err)
+	}
+	if !slices.Equal(envVars2, []string{"FOO=bar", "BAZ=1"}) || cmd2 != "/usr/bin/app" || !slices.Equal(args2, []string{"--flag"}) {
+		t.Fatalf("ParseHostExecArgs(env) = (%v, %q, %v)", envVars2, cmd2, args2)
+	}
+
+	// `env` with flags like `-u` must keep `env` as the command so host /usr/bin/env handles them.
+	envVars3, cmd3, args3, err := ParseHostExecArgs([]string{"--", "env", "-u", "FOO", "/usr/bin/app"})
+	if err != nil {
+		t.Fatalf("ParseHostExecArgs(env -u): %v", err)
+	}
+	if len(envVars3) != 0 || cmd3 != "env" || !slices.Equal(args3, []string{"-u", "FOO", "/usr/bin/app"}) {
+		t.Fatalf("ParseHostExecArgs(env -u) = (%v, %q, %v)", envVars3, cmd3, args3)
+	}
+
+	if _, _, _, err := ParseHostExecArgs([]string{"--"}); err == nil {
+		t.Fatalf("expected error for missing command")
+	}
+
+	tmp := t.TempDir()
+	appsDir := filepath.Join(tmp, "applications")
+	skipDir := filepath.Join(tmp, "default-apps")
+	proxyDir := filepath.Join(tmp, "proxy")
+	_ = os.MkdirAll(appsDir, 0o755)
+	_ = os.MkdirAll(skipDir, 0o755)
+	selfExe := "/home/u/.local/bin/apt-local"
+
+	// Host user app (like JetBrains IDEA) must be proxied.
+	ideaDesktop := `[Desktop Entry]
+Name=IntelliJ IDEA
+TryExec=/home/u/app/idea/bin/idea
+Exec="/home/u/app/idea/bin/idea" %f
+Icon=/home/u/app/idea/bin/idea.svg
+`
+	_ = os.WriteFile(filepath.Join(appsDir, "jetbrains-idea.desktop"), []byte(ideaDesktop), 0o644)
+
+	// Entry owned by default/rootfs/usr/share/applications must be skipped when skipDir is set.
+	_ = os.WriteFile(filepath.Join(appsDir, "winc.desktop"), []byte("[Desktop Entry]\nExec=/usr/bin/winc %F\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(skipDir, "winc.desktop"), []byte("[Desktop Entry]\nExec=/usr/bin/winc %F\n"), 0o644)
+
+	// apt-local exported desktop (by filename prefix) must be skipped.
+	_ = os.WriteFile(filepath.Join(appsDir, "apt-local-default-winc.desktop"), []byte("[Desktop Entry]\nExec=/home/u/.local/bin/apt-local run --gui -- winc %F\n"), 0o644)
+
+	// Custom desktop already calling apt-local must be skipped.
+	_ = os.WriteFile(filepath.Join(appsDir, "custom-winc.desktop"), []byte("[Desktop Entry]\nExec=/home/u/.local/bin/apt-local run --gui -- winc %F\n"), 0o644)
+
+	mounts := PrepareHostDesktopProxies(appsDir, skipDir, proxyDir, selfExe)
+	if len(mounts) != 1 {
+		t.Fatalf("expected 1 proxied host desktop, got %+v", mounts)
+	}
+	if mounts[0].GuestPath != filepath.Join(appsDir, "jetbrains-idea.desktop") {
+		t.Fatalf("unexpected GuestPath: %s", mounts[0].GuestPath)
+	}
+	proxiedBytes, err := os.ReadFile(mounts[0].ProxyPath)
+	if err != nil {
+		t.Fatalf("read proxy desktop: %v", err)
+	}
+	proxied := string(proxiedBytes)
+	wantExec := `Exec=/home/u/.local/bin/apt-local __internal-host-exec -- "/home/u/app/idea/bin/idea" %f`
+	if !strings.Contains(proxied, wantExec) {
+		t.Fatalf("expected rewritten Exec line %q in:\n%s", wantExec, proxied)
+	}
+	if strings.Contains(proxied, "TryExec=") {
+		t.Fatalf("expected TryExec stripped from proxied desktop:\n%s", proxied)
+	}
+	// Original host file must remain completely untouched.
+	origBytes, err := os.ReadFile(filepath.Join(appsDir, "jetbrains-idea.desktop"))
+	if err != nil || string(origBytes) != ideaDesktop {
+		t.Fatalf("host desktop file was modified unexpectedly")
 	}
 }

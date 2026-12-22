@@ -31,10 +31,11 @@ type ExecSpec struct {
 	FakeRoot       bool             `json:"fake_root,omitempty"`
 	UseKernelOvl   bool             `json:"use_kernel_ovl"`
 	OvlWorkDir     string           `json:"ovl_work_dir,omitempty"`
-	HostPasswdLine   string          `json:"host_passwd_line,omitempty"`
-	HostGroupLine    string          `json:"host_group_line,omitempty"`
-	HostFontMounts   []HostFontMount `json:"host_font_mounts,omitempty"`
-	HostBridgeSocket string          `json:"host_bridge_socket,omitempty"`
+	HostPasswdLine    string             `json:"host_passwd_line,omitempty"`
+	HostGroupLine     string             `json:"host_group_line,omitempty"`
+	HostFontMounts    []HostFontMount    `json:"host_font_mounts,omitempty"`
+	HostBridgeSocket  string             `json:"host_bridge_socket,omitempty"`
+	HostDesktopMounts []HostDesktopMount `json:"host_desktop_mounts,omitempty"`
 }
 
 // Backend executes commands inside a virtualized or prefixed environment.
